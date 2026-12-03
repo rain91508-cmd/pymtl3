@@ -68,6 +68,7 @@ import argparse
 import ast
 import copy
 import dataclasses as dc_mod
+import enum as enum_mod
 import importlib
 import inspect
 import json
@@ -75,7 +76,7 @@ import os
 import re
 import sys
 
-from pymtl3 import Component, DefaultPassGroup
+from pymtl3 import CalleeIfcCL, Component, DefaultPassGroup
 
 OUT_OF_DIALECT = "OUT_OF_DIALECT"
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
@@ -512,6 +513,11 @@ def literal_node(v):
     if isinstance(v, list):
         return ast.List(elts=[literal_node(e) for e in v],
                         ctx=ast.Load())
+    if isinstance(v, enum_mod.Enum):
+        # An enum member's repr is not Codon syntax; fold to the
+        # underlying scalar (the _try_fold discipline: int()
+        # strips IntEnum - a plain literal, not the member).
+        v = v.value
     return ast.Constant(value=v)
 
 
@@ -776,6 +782,586 @@ def _chain_of(node):
             return None
 
 
+def _callee_chain_parts(func):
+    """Unwind a call target s.<hop...>.<F>[i]... (optionally with a
+    trailing .rdy) to (hops, array_name, [slice nodes], rdy), where
+    hops are the attribute hops from s to the component owning the
+    callee array F. None for any other shape."""
+    rdy = False
+    node = func
+    if isinstance(node, ast.Attribute) and node.attr == "rdy":
+        rdy = True
+        node = node.value
+    slices = []
+    while isinstance(node, ast.Subscript):
+        slices.append(node.slice)
+        node = node.value
+    if not slices:
+        return None
+    slices.reverse()
+    hops = []
+    while isinstance(node, ast.Attribute):
+        hops.append(node.attr)
+        node = node.value
+    if not (isinstance(node, ast.Name) and node.id == "s") \
+            or not hops:
+        return None
+    hops.reverse()
+    return (hops[:-1], hops[-1], slices, rdy)
+
+
+def _substitute_names(node, bindings):
+    """Replace free Name loads in an arbitrary expression with
+    the binding nodes (deep-copied). A name bound anywhere inside
+    the expression (assignment, comprehension target, lambda or
+    def parameter) is local there and left alone - the expression
+    analogue of ModelInfo._substitute, which only accepts whole
+    function nodes."""
+    bound = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound.add(n.id)
+        elif isinstance(n, (ast.FunctionDef, ast.Lambda)):
+            for a in list(n.args.args) + list(n.args.kwonlyargs):
+                bound.add(a.arg)
+            if isinstance(n, ast.FunctionDef):
+                bound.add(n.name)
+    todo = {k: v for k, v in bindings.items() if k not in bound}
+    if not todo:
+        return
+
+    class Sub(ast.NodeTransformer):
+        def visit_Name(self, n):
+            if isinstance(n.ctx, ast.Load) and n.id in todo:
+                return copy.deepcopy(todo[n.id])
+            return n
+
+    Sub().visit(node)
+
+
+def _substitute_index_var(node, var, idx):
+    """Fold a component-list element call template for element
+    idx: replace free loads of the comprehension variable with
+    the literal index (the gentime fold, gap-2 discipline).
+    Returns None when the variable is rebound anywhere inside
+    the expression (a nested comprehension / lambda / assignment
+    target) - substitution would capture the wrong binding, so
+    the list is not classified."""
+
+    def binds(n):
+        if isinstance(n, ast.Name) and n.id == var \
+                and isinstance(n.ctx, ast.Store):
+            return True
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                          ast.Lambda)):
+            a = n.args
+            names = [x.arg for x in a.args] + [x.arg
+                                               for x in a.kwonlyargs]
+            if a.vararg:
+                names.append(a.vararg.arg)
+            if a.kwarg:
+                names.append(a.kwarg.arg)
+            return var in names
+        return False
+
+    if any(binds(n) for n in ast.walk(node)):
+        return None
+
+    class Sub(ast.NodeTransformer):
+        def visit_Name(self, n):
+            if n.id == var and isinstance(n.ctx, ast.Load):
+                return ast.Constant(value=idx)
+            return n
+
+    return Sub().visit(node)
+
+
+def _fstring_var_pattern(node, var):
+    """(prefix, suffix) when node is an f-string of constant text
+    around exactly one formatted load of var - the dynamic
+    registration name of a loop-built element,
+    f"<prefix>{<var>}<suffix>" - else None. A format spec or a
+    conversion makes the name something other than the plain
+    gentime fold of the variable, and does not match."""
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    pre, suf, seen = [], [], False
+    for part in node.values:
+        if isinstance(part, ast.Constant) \
+                and isinstance(part.value, str):
+            (suf if seen else pre).append(part.value)
+        elif isinstance(part, ast.FormattedValue) \
+                and isinstance(part.value, ast.Name) \
+                and part.value.id == var \
+                and part.format_spec is None \
+                and part.conversion == -1:
+            if seen:
+                return None
+            seen = True
+        else:
+            return None
+    if not seen:
+        return None
+    return ("".join(pre), "".join(suf))
+
+
+def _clist_subscript(node, lists):
+    """The component-list name when node is a subscript directly
+    on s.<name> with <name> a classified component list; else
+    None."""
+    if isinstance(node, ast.Subscript) and is_s_attr(node.value) \
+            and node.value.attr in lists:
+        return node.value.attr
+    return None
+
+
+def _clist_body_index(stmts):
+    """(nodes, parents, inside, bound_names) over a statement
+    list: every node by id, its parent, the ids inside a nested
+    scope (def / lambda / class / comprehension - a name occurring
+    there is not the body's own local), and the names such scopes
+    bind in the body's own scope."""
+    nodes, parents = {}, {}
+
+    def index(node, parent):
+        nodes[id(node)] = node
+        if parent is not None:
+            parents[id(node)] = parent
+        for ch in ast.iter_child_nodes(node):
+            index(ch, node)
+
+    for st in stmts:
+        index(st, None)
+    inside, bound_names = set(), set()
+
+    def mark(node, in_bar):
+        for ch in ast.iter_child_nodes(node):
+            bar = in_bar or isinstance(
+                ch, (ast.FunctionDef, ast.AsyncFunctionDef,
+                     ast.Lambda, ast.ClassDef, ast.ListComp,
+                     ast.SetComp, ast.DictComp, ast.GeneratorExp))
+            if bar:
+                inside.add(id(ch))
+                if not in_bar and isinstance(
+                        ch, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+                    bound_names.add(ch.name)
+            mark(ch, bar)
+
+    for st in stmts:
+        mark(st, False)
+    return nodes, parents, inside, bound_names
+
+
+def _clist_alias_analysis(stmts, params, lists):
+    """Element aliases (T2-b): a local bound by a plain assignment
+    to a component-list element reference (x = s.<F>[<idx>]) and
+    used only as the base of attribute accesses (x.<method>(...),
+    x.<field>) is an alias for the element, not a value: the
+    assignment is dropped and each use is rewritten to the element
+    reference itself, after which the ordinary literal-index /
+    dispatcher forms apply.
+
+    Qualification is strict - the mechanism never guesses. A name
+    qualifies only when it is not a parameter, every store of it
+    in the body is one of the alias assignments, it never occurs
+    inside a nested scope, every load is immediately consumed by
+    an attribute, and the flow simulation below finds every load
+    governed by an alias assignment whose index expression's free
+    names are not rebound between the assignment and the load.
+    Returns (drop, load_subs, exempt): the qualifying assignment
+    statements' ids, {load id: governing subscript node}, and the
+    qualifying assignments' subscript ids (the Scanner's exemption
+    set). A name that fails any rule is absent from all three -
+    its subscripts keep the ordinary refused outcome, so the
+    exemption and the rewrite agree by construction."""
+    if not lists:
+        return set(), {}, set()
+    nodes, parents, inside, bound_names = _clist_body_index(stmts)
+    cands = {}
+    for n in nodes.values():
+        if id(n) in inside:
+            continue
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                and isinstance(n.targets[0], ast.Name) \
+                and _clist_subscript(n.value, lists) is not None:
+            cands.setdefault(n.targets[0].id, []).append(n)
+    if not cands:
+        return set(), {}, set()
+    cand_assign_ids = {id(a) for assigns in cands.values()
+                       for a in assigns}
+    cand_target_ids = {id(a.targets[0]) for assigns in cands.values()
+                       for a in assigns}
+
+    def free_names(expr):
+        return {n.id for n in ast.walk(expr)
+                if isinstance(n, ast.Name)
+                and isinstance(n.ctx, ast.Load)}
+
+    names = set()
+    for name in cands:
+        if name in params or name in bound_names:
+            continue
+        ok = True
+        for n in nodes.values():
+            if not (isinstance(n, ast.Name) and n.id == name):
+                continue
+            if id(n) in inside:
+                ok = False
+                break
+            if isinstance(n.ctx, (ast.Store, ast.Del)):
+                if id(n) not in cand_target_ids:
+                    ok = False
+                    break
+            elif isinstance(n.ctx, ast.Load):
+                p = parents.get(id(n))
+                if not (isinstance(p, ast.Attribute) and p.value is n):
+                    ok = False
+                    break
+        if ok:
+            names.add(name)
+    if not names:
+        return set(), {}, set()
+
+    load_subs = {}
+    failed = set()
+
+    def expr_check(e, active, stale):
+        for n in ast.walk(e):
+            if id(n) in inside or not isinstance(n, ast.Name):
+                continue
+            if isinstance(n.ctx, ast.Load) and n.id in names:
+                if n.id in active and n.id not in stale:
+                    load_subs[id(n)] = active[n.id]
+                else:
+                    failed.add(n.id)
+            elif isinstance(n.ctx, ast.Store):
+                for x in list(active):
+                    if n.id in free_names(active[x]):
+                        stale.add(x)
+
+    def walk_children(node, active, stale):
+        for _f, v in ast.iter_fields(node):
+            if isinstance(v, list) and v and all(
+                    isinstance(x, ast.stmt) for x in v):
+                stale.update(visit_list(v, active, stale))
+            elif isinstance(v, list):
+                for x in v:
+                    if isinstance(x, ast.AST):
+                        visit_node(x, active, stale)
+            elif isinstance(v, ast.AST):
+                visit_node(v, active, stale)
+
+    def visit_node(node, active, stale):
+        if isinstance(node, ast.stmt):
+            visit_stmt(node, active, stale)
+        elif isinstance(node, ast.expr):
+            expr_check(node, active, stale)
+        elif isinstance(node, ast.AST):
+            walk_children(node, active, stale)
+
+    def visit_list(stmts2, active, stale):
+        active = dict(active)
+        stale = set(stale)
+        for st in stmts2:
+            visit_stmt(st, active, stale)
+        return stale
+
+    def visit_stmt(st, active, stale):
+        if id(st) in inside:
+            return
+        if id(st) in cand_assign_ids:
+            name = st.targets[0].id
+            expr_check(st.value, active, stale)
+            if name in names:
+                active[name] = st.value
+                stale.discard(name)
+            return
+        if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            # Python evaluates the value before the target binds.
+            if st.value is not None:
+                expr_check(st.value, active, stale)
+            targets = st.targets if isinstance(st, ast.Assign) \
+                else [st.target]
+            for t in targets:
+                expr_check(t, active, stale)
+            return
+        walk_children(st, active, stale)
+
+    visit_list(stmts, {}, set())
+    good = names - failed
+    drop = {id(a) for name in good for a in cands[name]}
+    exempt = {id(a.value) for name in good for a in cands[name]}
+    load_subs = {lid: sub for lid, sub in load_subs.items()
+                 if nodes[lid].id in good}
+    return drop, load_subs, exempt
+
+
+def _apply_clist_aliases(stmts, drop, load_subs):
+    """Apply _clist_alias_analysis to a body copy: replace every
+    governed alias load with a copy of its governing subscript
+    (its parent is the consuming attribute, by qualification) and
+    drop the alias assignment statements from their lists."""
+    nodes, parents = {}, {}
+
+    def index(node, parent):
+        nodes[id(node)] = node
+        if parent is not None:
+            parents[id(node)] = parent
+        for ch in ast.iter_child_nodes(node):
+            index(ch, node)
+
+    for st in stmts:
+        index(st, None)
+    for lid, sub in load_subs.items():
+        node = nodes.get(lid)
+        parent = parents.get(lid)
+        if node is not None and isinstance(parent, ast.Attribute) \
+                and parent.value is node:
+            parent.value = copy.deepcopy(sub)
+    for n in list(nodes.values()):
+        for _f, v in ast.iter_fields(n):
+            if isinstance(v, list) and v and all(
+                    isinstance(x, ast.stmt) for x in v):
+                nv = [x for x in v if id(x) not in drop]
+                if len(nv) != len(v):
+                    v[:] = nv
+    return [st for st in stmts if id(st) not in drop]
+
+
+def _clist_iter_loops(stmts, lists):
+    """Direct iteration over a component list (T2-b):
+    for <x> in s.<F>: ... - the loop variable is an element alias
+    bound by the iteration itself. Returns {id(for node): list
+    name} for the loops that qualify: target a plain name, no
+    orelse, and the name occurs nowhere in the body outside this
+    loop's own subtree (the unrolling deletes the variable, so a
+    use after the loop - where Python would still see the last
+    element - cannot be honoured), is never stored inside the
+    body, never occurs in a nested scope, and every load is
+    immediately consumed by an attribute. A loop that fails any
+    rule is absent - its iteration keeps the ordinary refused
+    outcome, so the Scanner's exemption and the rewrite agree."""
+    if not lists:
+        return {}
+    nodes, parents, inside, _bound = _clist_body_index(stmts)
+    out = {}
+    for n in nodes.values():
+        if not isinstance(n, ast.For) or id(n) in inside or n.orelse:
+            continue
+        if not (is_s_attr(n.iter) and n.iter.attr in lists):
+            continue
+        if not isinstance(n.target, ast.Name):
+            continue
+        x = n.target.id
+        own = {id(m) for m in ast.walk(n)}
+        ok = True
+        for m in nodes.values():
+            if not (isinstance(m, ast.Name) and m.id == x):
+                continue
+            if id(m) not in own or id(m) in inside:
+                ok = False
+                break
+            if m is n.target:
+                continue
+            if isinstance(m.ctx, (ast.Store, ast.Del)):
+                ok = False
+                break
+            p = parents.get(id(m))
+            if not (isinstance(p, ast.Attribute) and p.value is m):
+                ok = False
+                break
+        if ok:
+            out[id(n)] = n.iter.attr
+    return out
+
+
+def _clist_dyn_getattr(node, dyn_map):
+    """(list name, index expr) when node is
+    getattr(s, f"<pre>{<expr>}<suf>") and (pre, suf) is the
+    dynamic registration pattern recorded for a classified
+    component list - the name is an alias of the element. Any
+    other dynamic name does not match: in particular the
+    dynamic-name interface family has no component-list record
+    and never resolves here."""
+    if not isinstance(node, ast.Call) or node.keywords \
+            or len(node.args) != 2:
+        return None
+    if not (isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"):
+        return None
+    if not (isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "s"):
+        return None
+    js = node.args[1]
+    if not isinstance(js, ast.JoinedStr):
+        return None
+    pre, suf, idx = [], [], None
+    for part in js.values:
+        if isinstance(part, ast.Constant) \
+                and isinstance(part.value, str):
+            (suf if idx is not None else pre).append(part.value)
+        elif isinstance(part, ast.FormattedValue) \
+                and part.format_spec is None \
+                and part.conversion == -1:
+            if idx is not None:
+                return None
+            idx = part.value
+        else:
+            return None
+    if idx is None:
+        return None
+    pat = ("".join(pre), "".join(suf))
+    for lname, dyn in dyn_map.items():
+        if dyn == pat:
+            return (lname, idx)
+    return None
+
+
+def _subst_iter_var(node, var, sub):
+    """Replace the iteration variable's attribute-consumed loads
+    in an unrolled iteration body with the literal element
+    reference (qualification has already established that every
+    load of var is the base of an attribute)."""
+
+    class Sub(ast.NodeTransformer):
+        def visit_Attribute(self, n):
+            if isinstance(n.value, ast.Name) and n.value.id == var:
+                n.value = copy.deepcopy(sub)
+            return self.generic_visit(n)
+
+    return Sub().visit(node)
+
+
+def _ref_key(ref):
+    """A canonical key for an interface method/rdy ref, for
+    comparing refs across plans (lambda refs carry AST nodes,
+    which compare by structure, not identity)."""
+    if ref is None:
+        return None
+    if ref[0] == "fn":
+        return ("fn", ref[1])
+    return (ref[0], ast.dump(ref[1]))
+
+
+def _resolve_callee_chain(plan, func):
+    """(target plan, array name, [slice nodes], rdy, array record)
+    when func reaches a callee interface array of a subcomponent
+    (or of the plan itself) by an s-rooted subscripted chain; else
+    None."""
+    parts = _callee_chain_parts(func)
+    if parts is None:
+        return None
+    hops, name, slices, rdy = parts
+    cur = plan
+    for hop in hops:
+        cur = cur.sub_plans.get(hop) if cur is not None else None
+        if cur is None:
+            return None
+    arr = cur.callee_arrays.get(name)
+    if arr is None or len(slices) != len(arr["counts"]):
+        return None
+    return (cur, name, slices, rdy, arr)
+
+
+def _resolve_component_chain(plan, func):
+    """(owner plan, list name, slice node, method, rdy, hops) when
+    func is s.<hops>.<F>[<slice>].<method> - optionally with a
+    trailing .rdy() - where F is a component list of the plan the
+    hops reach; else None. hops are the attribute hops from s to
+    and including F."""
+    rdy = False
+    node = func
+    if isinstance(node, ast.Attribute) and node.attr == "rdy":
+        rdy = True
+        node = node.value
+    if not isinstance(node, ast.Attribute):
+        return None
+    method = node.attr
+    sub = node.value
+    if not isinstance(sub, ast.Subscript):
+        return None
+    hops = []
+    base = sub.value
+    while isinstance(base, ast.Attribute):
+        hops.append(base.attr)
+        base = base.value
+    if not (isinstance(base, ast.Name) and base.id == "s") \
+            or not hops:
+        return None
+    hops.reverse()
+    cur = plan
+    for hop in hops[:-1]:
+        cur = cur.sub_plans.get(hop) if cur is not None else None
+        if cur is None:
+            return None
+    if hops[-1] not in cur.component_lists:
+        return None
+    return (cur, hops[-1], sub.slice, method, rdy, hops)
+
+
+def _resolve_lowered_component_chain(plan, func):
+    """(owner plan, list name, index, method, rdy, hops) when func
+    is s.<hops>.<F>_<i>.<method> - optionally with a trailing
+    .rdy() - the form visit_Attribute's subscript lowering
+    produces from s.<hops>.<F>[i].<method> before visit_Call sees
+    the call. hops are the attribute hops from s to the owner,
+    not including the element attribute."""
+    rdy = False
+    node = func
+    if isinstance(node, ast.Attribute) and node.attr == "rdy":
+        rdy = True
+        node = node.value
+    if not isinstance(node, ast.Attribute):
+        return None
+    method = node.attr
+    elem_node = node.value
+    if not isinstance(elem_node, ast.Attribute):
+        return None
+    hops = []
+    base = elem_node.value
+    while isinstance(base, ast.Attribute):
+        hops.append(base.attr)
+        base = base.value
+    if not (isinstance(base, ast.Name) and base.id == "s"):
+        return None
+    hops.reverse()
+    cur = plan
+    for hop in hops:
+        cur = cur.sub_plans.get(hop) if cur is not None else None
+        if cur is None:
+            return None
+    for lname, lst in cur.component_lists.items():
+        if elem_node.attr in lst["elements"]:
+            return (cur, lname,
+                    lst["elements"].index(elem_node.attr),
+                    method, rdy, hops)
+    return None
+
+
+def _list_subscript_owner(plan, sub):
+    """(owner plan, list name, hops) when sub is s.<hops>.<F>[...]
+    with F a component list of the plan the hops reach; else
+    None."""
+    hops = []
+    base = sub.value
+    while isinstance(base, ast.Attribute):
+        hops.append(base.attr)
+        base = base.value
+    if not (isinstance(base, ast.Name) and base.id == "s") \
+            or not hops:
+        return None
+    hops.reverse()
+    cur = plan
+    for hop in hops[:-1]:
+        cur = cur.sub_plans.get(hop) if cur is not None else None
+        if cur is None:
+            return None
+    if hops[-1] not in cur.component_lists:
+        return None
+    return (cur, hops[-1], hops)
+
+
 def _chain_ast(segs, idx_expr=None):
     """An s-rooted AST expression from interface-array chain
     segments; a ("var",) subscript takes idx_expr."""
@@ -796,7 +1382,9 @@ def _is_ifc_stmt(plan, stmt):
     generation time)."""
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
             and is_s_attr(stmt.targets[0]) \
-            and stmt.targets[0].attr in plan.ifc_arrays:
+            and (stmt.targets[0].attr in plan.ifc_arrays
+                 or stmt.targets[0].attr
+                 in plan.info.callee_array_decls):
         return True
     if isinstance(stmt, ast.AugAssign) \
             and isinstance(stmt.op, ast.FloorDiv) \
@@ -806,6 +1394,10 @@ def _is_ifc_stmt(plan, stmt):
         return True
     if isinstance(stmt, ast.For) and stmt.body and all(
             _is_ifc_stmt(plan, s2) for s2 in stmt.body):
+        return True
+    if isinstance(stmt, ast.If) and stmt.body and all(
+            _is_ifc_stmt(plan, s2)
+            for s2 in stmt.body + stmt.orelse):
         return True
     return False
 
@@ -991,7 +1583,19 @@ class ModelInfo:
         self.caller_ports = {}  # name -> stmt
         self.connections = {}   # caller -> (sub_attr, callee_name)
         self.ifc_array_decls = {}  # name -> raw interface-array decl
+        self.callee_array_decls = {}  # name -> raw callee-array decl
+        self.component_list_decls = {}  # name -> raw component-list
+                                      # decl (T2): {"elt", "var",
+                                      # "bound", "factory", "stmt"};
+                                      # the loop shape (T2-b) adds
+                                      # "loop_stmt" and "dyn"
         self.subcomponents = {}  # attr -> (cls_name, Call node, stmt)
+        self.construct_imports = {}  # name -> object bound by an
+        # import statement inside construct (rider P)
+        self.subcomponent_candidates = {}  # attr -> [(cls_name, Call, stmt)]
+        # Only for attrs assigned >= 2 distinct component classes
+        # (config-selected subcomponents, T1); _build_plan selects
+        # the candidate matching the elaborated instance's class.
         self.helper_aliases = {}  # attr -> closure name
         self.block_regs = set()  # attrs assigned a block closure
         self.class_blocks = {}   # name -> (kind, FunctionDef), class-level
@@ -1029,6 +1633,8 @@ class ModelInfo:
                     self._note_origin(node, binfo)
         for name, (kind, node) in self.class_blocks.items():
             self.blocks.setdefault(name, (kind, node))
+
+        self._collect_construct_imports()
 
         for stmt in self.construct_stmts:
             if isinstance(stmt, ast.FunctionDef):
@@ -1108,6 +1714,8 @@ class ModelInfo:
         # the existing "bad" ref diagnostic.
         self.factories = {}
         self._resolve_factory_refs()
+        self.extract_callee_arrays()
+        self.extract_component_lists()
 
     def _find_backrefs(self, stmts, loop_vars):
         for stmt in stmts:
@@ -1277,6 +1885,23 @@ class ModelInfo:
 
         Sub().visit(node)
 
+    def _register_subcomponent(self, attr, cls_name, val, stmt):
+        """Record an s.<attr> = <Component>(...) declaration. When
+        an attribute is assigned >= 2 DISTINCT component classes
+        (a config-selected subcomponent, e.g. BPU's cpred_l2),
+        keep every candidate: _build_plan selects the one matching
+        the elaborated instance's class. The dict entry stays the
+        last-assigned candidate, which is also the fallback when
+        no instance (or no match) is available."""
+        prev = self.subcomponents.get(attr)
+        if prev is not None and prev[0] != cls_name:
+            cands = self.subcomponent_candidates.get(attr)
+            if cands is None:
+                cands = self.subcomponent_candidates[attr] = [prev]
+            if all(c[0] != cls_name for c in cands):
+                cands.append((cls_name, val, stmt))
+        self.subcomponents[attr] = (cls_name, val, stmt)
+
     def _classify_setattr(self, name, val, stmt):
         """Register a setattr(s, name, val) declaration the way
         _classify_assign registers the direct assignment form."""
@@ -1293,7 +1918,8 @@ class ModelInfo:
                 return
             cls = self._callable_class(val.func)
             if cls is not None and issubclass(cls, Component):
-                self.subcomponents[name] = (cls.__name__, val, stmt)
+                self._register_subcomponent(name, cls.__name__,
+                                            val, stmt)
 
     def _find_setattr_decls(self):
         aliases = {"s"}
@@ -1360,7 +1986,8 @@ class ModelInfo:
                 and issubclass(self._callable_class(val.func),
                                Component):
             sub_cls = self._callable_class(val.func)
-            self.subcomponents[attr] = (sub_cls.__name__, val, stmt)
+            self._register_subcomponent(attr, sub_cls.__name__,
+                                        val, stmt)
         elif isinstance(val, ast.Name) and val.id in self.blocks:
             self.block_regs.add(attr)
         elif isinstance(val, ast.Name) and val.id in self.closures:
@@ -1461,6 +2088,253 @@ class ModelInfo:
                 d["locals"] = locals_
                 self.ifc_array_decls[name] = d
 
+    def _component_call(self, node):
+        """The Component subclass a call node constructs, or None."""
+        if not isinstance(node, ast.Call):
+            return None
+        cls = self._callable_class(node.func)
+        if isinstance(cls, type) and issubclass(cls, Component):
+            return cls
+        return None
+
+    def extract_component_lists(self):
+        """Component lists (T2): an s.<F> assigned a list of
+        component instances built by a visible per-element
+        construction call - a construct-local factory returning a
+        list comprehension / literal list of component calls, or
+        such a comprehension / list assigned directly - is a fixed
+        collection of child components, not state. The Fetch loop
+        shape (T2-b) - a construct loop that constructs each
+        element into a local, optionally registers it by a
+        f-string setattr over the loop variable, and appends it
+        to s.<F> - reduces to the same declaration: the loop is
+        the factory, spread over statements. Record the raw
+        declaration (element call template, loop variable, range
+        bound, factory name); the Plan resolves the count and the
+        per-element bindings against the elaborated instance
+        (Translator._resolve_component_lists). A list whose
+        per-element call nodes cannot be recovered (built from
+        pre-built variables, returned by an opaque helper) is not
+        recorded - the mechanism never guesses."""
+        if getattr(self, "_clist_extracted", False):
+            return
+        self._clist_extracted = True
+
+        def elt_shape(value):
+            """(var, bound, elt) for a component-list expression:
+            var is the comprehension variable (None for a literal
+            list), bound the range-bound expression (or
+            ("litcount", n)), elt the element call template (or
+            the list of per-element calls). None otherwise."""
+            if isinstance(value, ast.ListComp) \
+                    and len(value.generators) == 1:
+                gen = value.generators[0]
+                it = gen.iter
+                if not isinstance(gen.target, ast.Name) or gen.ifs:
+                    return None
+                if not (isinstance(it, ast.Call)
+                        and isinstance(it.func, ast.Name)
+                        and it.func.id == "range"
+                        and len(it.args) == 1):
+                    return None
+                if self._component_call(value.elt) is not None:
+                    return (gen.target.id, it.args[0], value.elt)
+                return None
+            if isinstance(value, ast.List) and value.elts and all(
+                    self._component_call(e) is not None
+                    for e in value.elts):
+                return (None, ("litcount", len(value.elts)),
+                        list(value.elts))
+            return None
+
+        def loop_shape(node):
+            """(list name, decl) when node is the Fetch loop shape:
+            for <v> in range(<bound>): <local> = <Cls>(...) -
+            optionally setattr(s, f"<pre>{<v>}<suf>", <local>) -
+            s.<L>.append(<local>), with no other statements in the
+            loop body. The setattr, when present, must name the
+            element by the gentime-foldable f-string over the loop
+            variable (its (prefix, suffix) is recorded as the
+            list's dynamic-name pattern); a setattr of the element
+            under any other name, a second construction, or any
+            further statement makes the loop something else -
+            its statements could not all be the declaration, and
+            the shape is not recorded."""
+            if not isinstance(node, ast.For) or node.orelse \
+                    or not isinstance(node.target, ast.Name):
+                return None
+            var = node.target.id
+            it = node.iter
+            if not (isinstance(it, ast.Call)
+                    and isinstance(it.func, ast.Name)
+                    and it.func.id == "range" and len(it.args) == 1):
+                return None
+            local = elt = dyn = app = None
+            for st in node.body:
+                if isinstance(st, ast.Assign) \
+                        and len(st.targets) == 1 \
+                        and isinstance(st.targets[0], ast.Name) \
+                        and self._component_call(st.value) is not None:
+                    if elt is not None:
+                        return None
+                    local, elt = st.targets[0].id, st.value
+                elif isinstance(st, ast.Expr) \
+                        and isinstance(st.value, ast.Call) \
+                        and isinstance(st.value.func, ast.Name) \
+                        and st.value.func.id == "setattr" \
+                        and len(st.value.args) == 3 \
+                        and isinstance(st.value.args[0], ast.Name) \
+                        and st.value.args[0].id == "s" \
+                        and isinstance(st.value.args[2], ast.Name) \
+                        and st.value.args[2].id == local:
+                    d = _fstring_var_pattern(st.value.args[1], var)
+                    if d is None or dyn is not None:
+                        return None
+                    dyn = d
+                elif isinstance(st, ast.Expr) \
+                        and isinstance(st.value, ast.Call) \
+                        and isinstance(st.value.func, ast.Attribute) \
+                        and st.value.func.attr == "append" \
+                        and is_s_attr(st.value.func.value) \
+                        and len(st.value.args) == 1 \
+                        and isinstance(st.value.args[0], ast.Name) \
+                        and st.value.args[0].id == local:
+                    if app is not None:
+                        return None
+                    app = st.value.func.value.attr
+                else:
+                    return None
+            if elt is None or app is None:
+                return None
+            return app, {"elt": elt, "var": var, "bound": it.args[0],
+                         "factory": None, "stmt": node,
+                         "loop_stmt": node, "dyn": dyn}
+
+        def rec(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, ast.For):
+                got = loop_shape(node)
+                if got is not None:
+                    lname, decl = got
+                    if lname not in self.component_list_decls:
+                        self.component_list_decls[lname] = decl
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and is_s_attr(node.targets[0]):
+                name = node.targets[0].attr
+                if name not in self.component_list_decls:
+                    value, factory = node.value, None
+                    shape = elt_shape(value)
+                    if shape is None and isinstance(value, ast.Call) \
+                            and isinstance(value.func, ast.Name) \
+                            and value.func.id in self.closures \
+                            and not value.args and not value.keywords:
+                        # A construct-local factory: dig into its
+                        # body for the returned list expression.
+                        fnode = self.closures[value.func.id]
+                        body = list(fnode.body)
+                        if body and isinstance(body[0], ast.Expr) \
+                                and isinstance(body[0].value,
+                                               ast.Constant) \
+                                and isinstance(body[0].value.value,
+                                               str):
+                            body = body[1:]
+                        if len(body) == 1 \
+                                and isinstance(body[0], ast.Return) \
+                                and body[0].value is not None:
+                            shape = elt_shape(body[0].value)
+                            if shape is not None:
+                                factory = value.func.id
+                    if shape is not None:
+                        var, bound, elt = shape
+                        self.component_list_decls[name] = {
+                            "elt": elt, "var": var, "bound": bound,
+                            "factory": factory, "stmt": node}
+            for ch in ast.iter_child_nodes(node):
+                rec(ch)
+
+        for stmt in self.construct_stmts:
+            rec(stmt)
+
+    def extract_callee_arrays(self):
+        """Callee interface arrays (gap-2): an s.<F> assigned a list
+        of CalleeIfcCL interfaces in construct - a comprehension
+        over range(...) (one or two dimensions) or a literal list -
+        is a family of callee ports, not state. Record the raw
+        declaration (dimension variables and bounds, the element
+        CalleeIfcCL call template, guard Ifs); the Plan resolves
+        counts and registers one interface per element, named
+        <F>_<i> or <F>_<i>_<j> - the names the setattr form used
+        to synthesize."""
+        if getattr(self, "_callee_extracted", False):
+            return
+        self._callee_extracted = True
+
+        def is_callee_call(node):
+            return isinstance(node, ast.Call) \
+                and isinstance(node.func, ast.Name) \
+                and node.func.id == "CalleeIfcCL"
+
+        def range_dim(gen):
+            it = gen.iter
+            if isinstance(it, ast.Call) \
+                    and isinstance(it.func, ast.Name) \
+                    and it.func.id == "range" and len(it.args) == 1 \
+                    and isinstance(gen.target, ast.Name) \
+                    and not gen.ifs:
+                return (gen.target.id, it.args[0])
+            return None
+
+        def match(value):
+            """(dims, elt_call or elt_calls) for a callee-array
+            list expression, else None. dims entries are
+            (var_name, bound_expr) or ("litcount", n)."""
+            if isinstance(value, ast.ListComp) \
+                    and len(value.generators) == 1:
+                d0 = range_dim(value.generators[0])
+                if d0 is None:
+                    return None
+                elt = value.elt
+                if is_callee_call(elt):
+                    return ([d0], elt)
+                if isinstance(elt, ast.ListComp) \
+                        and len(elt.generators) == 1:
+                    d1 = range_dim(elt.generators[0])
+                    if d1 is not None and is_callee_call(elt.elt):
+                        return ([d0, d1], elt.elt)
+                return None
+            if isinstance(value, ast.List) and value.elts \
+                    and all(is_callee_call(e) for e in value.elts):
+                return ([("litcount", len(value.elts))],
+                        list(value.elts))
+            return None
+
+        def rec(node, guards):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, ast.If):
+                for ch in node.body:
+                    rec(ch, guards + [node.test])
+                for ch in node.orelse:
+                    rec(ch, guards)
+                return
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and is_s_attr(node.targets[0]):
+                m = match(node.value)
+                if m is not None:
+                    name = node.targets[0].attr
+                    if name not in self.callee_array_decls:
+                        self.callee_array_decls[name] = {
+                            "dims": m[0], "elt": m[1],
+                            "guards": guards, "stmt": node}
+            for ch in ast.iter_child_nodes(node):
+                rec(ch, guards)
+
+        for stmt in self.construct_stmts:
+            rec(stmt, [])
+
     def _classify_augassign(self, stmt):
         if isinstance(stmt.op, ast.FloorDiv) \
                 and isinstance(stmt.target, ast.Attribute) \
@@ -1502,6 +2376,51 @@ class ModelInfo:
         ns.update(self.module.__dict__)
         return ns
 
+    def _collect_construct_imports(self):
+        """Rider P: names bound by import statements INSIDE
+        construct (e.g. IEW's `from .phys_reg_file_cl import
+        PhysRegFileCL` immediately before the construction).
+        _callable_class resolves a construction's callee name only
+        through the module __dict__ and the bases' modules, so a
+        class imported in construct was invisible: the assignment
+        fell through to a state field and the child never became
+        a subcomponent - no plan, and its schedule entries had
+        nothing to bind to. Resolve each bound name here, against
+        this class's own package for relative imports; a failed
+        resolution is skipped (the name stays unresolvable,
+        exactly as before). The walk covers the merged construct
+        body, so imports in a base's construct are collected by
+        the subclass that merges it as well."""
+        for stmt in self.construct_stmts:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.ImportFrom):
+                    mod_name = "." * node.level + (node.module or "")
+                    try:
+                        mod = importlib.import_module(
+                            mod_name,
+                            package=self.module.__package__)
+                    except Exception:
+                        continue
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        obj = getattr(mod, alias.name, None)
+                        if obj is not None:
+                            self.construct_imports[
+                                alias.asname or alias.name] = obj
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        try:
+                            mod = importlib.import_module(alias.name)
+                        except Exception:
+                            continue
+                        if alias.asname:
+                            self.construct_imports[alias.asname] = mod
+                        else:
+                            top = alias.name.split(".")[0]
+                            self.construct_imports.setdefault(
+                                top, sys.modules.get(top, mod))
+
     def _callable_class(self, func_node):
         if isinstance(func_node, ast.Name):
             obj = self.module.__dict__.get(func_node.id)
@@ -1511,6 +2430,16 @@ class ModelInfo:
             # the base's module.
             for binfo in self.bases:
                 obj = binfo.module.__dict__.get(func_node.id)
+                if isinstance(obj, type):
+                    return obj
+            # Rider P: a name bound by an import inside construct
+            # (this class's collection walks the merged body; the
+            # bases' own collections cover their unmerged path).
+            obj = self.construct_imports.get(func_node.id)
+            if isinstance(obj, type):
+                return obj
+            for binfo in self.bases:
+                obj = binfo.construct_imports.get(func_node.id)
                 if isinstance(obj, type):
                     return obj
             return None
@@ -1785,12 +2714,74 @@ class Plan:
         self.key = self.cls_name + suffix  # Codon class name
         self.path = path              # "" for root, ".sm" etc.
         self.field_types = {}         # name -> Type (state fields)
+        self.no_fold_params = set()   # construct params whose literal
+                                      # binding must NOT fold into
+                                      # this plan's _init_state body:
+                                      # component-list child plans
+                                      # whose binding for the param
+                                      # varies per element (T2) - the
+                                      # value arrives through the
+                                      # _init_state argument instead
         self.locked = set()           # fields whose type came from a value
         self.dropped_fields = set()   # fields bound to gentime params
         self.promoted = {}            # captured local name -> Type
         self.sub_plans = {}           # attr -> Plan
+        self.site_bindings = {}       # attr -> (bindings, gentime)
+                                      # recorded for EVERY subcompo-
+                                      # nent site of this plan (S1,
+                                      # sibling plan-sharing stage
+                                      # 2): the site's own construct
+                                      # bindings, kept even when the
+                                      # site shares another
+                                      # instance's plan - acted-on
+                                      # sites are delivered from
+                                      # this store, and stage G
+                                      # consumes it for guarded
+                                      # sites
+        self.sibling_live = set()     # attrs whose plan-sharing
+                                      # pair was acted on (S1): the
+                                      # site receives its recorded
+                                      # bindings at init emission
+                                      # instead of the shared plan's
+        self.site_stmts = {}          # attr -> the construct
+                                      # Assign node of the site
+                                      # (post candidate selection):
+                                      # the emitter's guarded
+                                      # surgery (G) locates a site
+                                      # inside its guard statements
+                                      # by this node's identity
+        self.guarded_live = set()     # attrs whose plan-sharing
+                                      # pair was acted on under a
+                                      # construct-time guard (G,
+                                      # sibling plan-sharing stage
+                                      # 3): a subset of sibling_live
+                                      # whose delivery happens
+                                      # inside the replayed guard
+                                      # instead of at the top level
+        self.guarded_off = set()      # attrs whose guarded site
+                                      # shares a plan but whose
+                                      # instance is absent from
+                                      # this tree (the guard is off
+                                      # at elaboration): no pair is
+                                      # acted on and no warning
+                                      # exists, but the emitter
+                                      # still delivers the site
+                                      # under its replayed guard
+                                      # from its recorded bindings -
+                                      # the verbatim kwargs
+                                      # construction it replaces is
+                                      # not compilable in any tree
         self.helper_sigs = {}         # name -> ([arg Types], ret Type)
         self.ifc_arrays = {}          # name -> resolved interface array
+        self.callee_arrays = {}       # name -> resolved callee array:
+                                      # {"counts": (n, ...), "elements":
+                                      #  {idx_tuple: interface name}}
+        self.component_lists = {}     # name -> resolved component
+                                      # list (T2): {"count", "child",
+                                      # "elements": [attr names],
+                                      # "bindings": [(bindings,
+                                      # gentime) per element],
+                                      # "factory": name or None}
         self.ifc_forms = {}           # name -> {"method"} / {"rdy"} used
         self.method_sigs = {}         # ifc -> ([arg Types], ret Type)
         self.rdy_sigs = {}            # ifc -> ([arg Types], ret Type)
@@ -2319,9 +3310,24 @@ class Translator:
                 plan.field_types[name] = UNKNOWN
         # Subcomponents (recursive).
         for attr, (sub_name, call_node, stmt) in info.subcomponents.items():
-            sub_cls = info._callable_class(call_node.func)
             sub_inst = getattr(inst, attr, None) if inst is not None \
                 else None
+            cands = info.subcomponent_candidates.get(attr)
+            if cands and sub_inst is not None:
+                # Config-selected subcomponent (T1): choose the
+                # candidate whose class is the elaborated
+                # instance's actual class. The selection cannot
+                # disagree with the runtime object, by construction.
+                # With no instance or no match, the last-assigned
+                # candidate above stands (today's behaviour); the
+                # unselected classes are never planned in this tree.
+                actual = type(sub_inst).__name__
+                for c_name, c_call, c_stmt in cands:
+                    if c_name == actual:
+                        sub_name, call_node, stmt = \
+                            c_name, c_call, c_stmt
+                        break
+            sub_cls = info._callable_class(call_node.func)
             sub_info = self.get_info(sub_cls)
             self.scan_module_dataclasses(sub_info)
             bindings, gentime = {}, {}
@@ -2344,9 +3350,53 @@ class Translator:
                         else ("expr", dtext)
             sub = Plan(self, sub_info, sub_inst, bindings, gentime,
                        plan.path + "." + attr)
+            # S1 (sibling plan-sharing program, stage 2): record
+            # every site's own bindings on the parent plan before
+            # a key hit can discard them - unconditionally,
+            # guarded sites included, because stage G consumes
+            # the same store.
+            plan.site_bindings[attr] = (bindings, gentime)
+            plan.site_stmts[attr] = stmt
             if sub.key in self.plans:
-                sub = self.plans[sub.key]
+                existing = self.plans[sub.key]
+                if not self._sibling_act(plan, attr, stmt, sub,
+                                         existing) \
+                        and not self._sibling_act_guarded(
+                                plan, attr, stmt, sub, existing):
+                    # Not acted on: the S3 guard (stage 1) names
+                    # the silent share, and this site's emission
+                    # proceeds exactly as before. A site whose
+                    # instance is absent (its guard is off in this
+                    # tree) has nothing to warn about, but G still
+                    # delivers it under the replayed guard.
+                    if sub.instance is None \
+                            and self._guard_chain(plan, stmt):
+                        plan.guarded_off.add(attr)
+                    self._warn_sibling_bindings(plan, attr,
+                                                call_node, sub,
+                                                existing)
+                sub = existing
             else:
+                if sub_inst is None and inst is not None:
+                    # The attribute is absent from the elaborated
+                    # instance: a config-guarded subcomponent whose
+                    # guard is off in this tree. The plan still
+                    # mirrors the source structure (the emitter
+                    # declares and constructs the child; the model's
+                    # bodies guard at runtime), so it needs an
+                    # instance to type its fields from. Construct a
+                    # default instance of the selected class as a
+                    # typing oracle: bindings above still come from
+                    # the real call site, and only types are read
+                    # from the oracle. If the class cannot be
+                    # constructed bare, the plan keeps instance
+                    # None, as before.
+                    try:
+                        oracle = sub_cls()
+                        oracle.apply(DefaultPassGroup())
+                        sub.instance = oracle
+                    except Exception:
+                        pass
                 self.plans[sub.key] = sub
                 self._build_plan(sub)
             plan.sub_plans[attr] = sub
@@ -2373,7 +3423,383 @@ class Translator:
         # Port aliases (cluster 6): resolve last - the subtree and
         # every sub-plan's own aliases exist by now.
         self._resolve_aliases(plan)
+        self._resolve_factory_ifcs(plan)
+        self._resolve_callee_arrays(plan)
+        self._resolve_component_lists(plan)
         self._resolve_ifc_arrays(plan)
+
+    # -- S3 guard: sibling plan-sharing -------------------------------
+    # First stage of the sibling plan-sharing program (audit:
+    # sibling_pricing.md). A plan's key is its class name plus the
+    # cfg_entry_factory gentime suffix; bindings are NOT part of
+    # the key, so a second named instance of a class silently
+    # inherits the first instance's plan - its own bindings are
+    # computed in _build_plan's subcomponent loop and discarded at
+    # the key hit. The guard compares the discarded bindings
+    # against the plan's, BY VALUE, and warns (E' class: never
+    # refuses; generation proceeds exactly as before). The full
+    # fix is the S1+D+G program; this stage ends the silence and
+    # builds the comparison it reuses.
+
+    def _plan_parent(self, plan):
+        """The plan in whose construct `plan` was built, found by
+        path (a plan is registered before its subtree is built, so
+        the parent is always present when a child site is
+        processed). None for the root plan."""
+        if not plan.path:
+            return None
+        parent_path = plan.path.rpartition(".")[0]
+        for p in self.plans.values():
+            if p.path == parent_path:
+                return p
+        return None
+
+    def _param_value(self, plan, name, depth=0):
+        """The value of plan's own construct parameter `name`. The
+        binding was classified in plan's parent's construct scope
+        (root parameters carry their runtime value directly)."""
+        b = plan.bindings.get(name)
+        if b is None:
+            return self._FAIL
+        if b[0] in ("literal", "runtime"):
+            return b[1]
+        if b[0] != "expr" or depth > 24:
+            return self._FAIL
+        parent = self._plan_parent(plan)
+        if parent is None:
+            # A root parameter bound by its default text: the
+            # text is a default expression in the root's module.
+            try:
+                return eval(b[1], dict(plan.info.merged_namespace()))
+            except Exception:
+                return self._FAIL
+        return self._binding_value(parent, b, depth + 1)
+
+    def _binding_value(self, scope, binding, depth=0):
+        """The value a subcomponent site's binding delivers.
+        `scope` is the plan in whose construct the binding was
+        written: literal/runtime bindings carry their value; an
+        expr is source text over scope's own parameters, evaluated
+        with those parameters' values (recursively, via
+        _param_value) over scope's module namespace. _FAIL when
+        any step is indeterminable (the text loads a construct
+        local, a gentime value, or an unbound name) - the caller
+        treats such a parameter as uncomparable, never as
+        differing."""
+        kind, payload = binding
+        if kind in ("literal", "runtime"):
+            return payload
+        if kind != "expr" or scope is None or depth > 24:
+            return self._FAIL
+        env = dict(scope.info.merged_namespace())
+        for name in scope.bindings:
+            v = self._param_value(scope, name, depth + 1)
+            if v is not self._FAIL:
+                env[name] = v
+        try:
+            return eval(payload, env)
+        except Exception:
+            return self._FAIL
+
+    @staticmethod
+    def _fmt_binding_value(v):
+        r = repr(v)
+        return r if len(r) <= 60 else r[:57] + "..."
+
+    def _sibling_diffs(self, parent, site, existing):
+        """The differences between a key-hit site's bindings and
+        the shared plan's, compared BY EVALUATED VALUE, as
+        (param, kind, plan text, site text) rows. Kind is
+        "value" (value-classified at both sites and the evaluated
+        values differ), "gentime" (gentime at both sites,
+        payloads differ), or "cross" (classified differently at
+        the two sites, or present at only one).
+        Expression-text differences whose values coincide (BTB's
+        cfg_ways / cfg_num_banks at BPU defaults) do not appear.
+        A value that cannot be determined makes its parameter
+        uncomparable, never differing. Component-list elements
+        never reach here - their bindings are compared in
+        _resolve_component_lists (T2)."""
+
+        def cls_of(plan_, pname):
+            # A parameter's classification at one site: a value
+            # binding, a gentime binding, or (for a parameter the
+            # site never classified) absent.
+            if pname in plan_.bindings:
+                return ("value", plan_.bindings[pname])
+            if pname in plan_.gentime:
+                return ("gentime", plan_.gentime[pname])
+            return None
+
+        diffs = []
+        for pname in list(site.bindings) + list(site.gentime) + [
+                p for p in list(existing.bindings)
+                + list(existing.gentime)
+                if p not in site.bindings and p not in site.gentime]:
+            sc = cls_of(site, pname)
+            ec = cls_of(existing, pname)
+            if sc == ec:
+                continue
+            if sc is not None and ec is not None \
+                    and sc[0] == "value" and ec[0] == "value":
+                sv = self._binding_value(parent, sc[1])
+                ev = self._binding_value(
+                    self._plan_parent(existing), ec[1])
+                if sv is self._FAIL or ev is self._FAIL:
+                    continue
+                try:
+                    differ = bool(sv != ev)
+                except Exception:
+                    differ = repr(sv) != repr(ev)
+                if differ:
+                    diffs.append((pname, "value",
+                                  self._fmt_binding_value(ev),
+                                  self._fmt_binding_value(sv)))
+            elif sc is not None and ec is not None \
+                    and sc[0] == "gentime" and ec[0] == "gentime":
+                # Gentime bindings compare by payload (factory
+                # identity): the cfg_entry_factory entry type is
+                # part of the plan key, but any other factory /
+                # lambda parameter that differs across a key hit
+                # is the same silent share.
+                diffs.append((pname, "gentime",
+                              self._fmt_binding_value(ec[1]),
+                              self._fmt_binding_value(sc[1])))
+            else:
+                # Classified differently at the two sites - a
+                # value at one, a gentime factory at the other
+                # (a Name-passed entry factory does not split the
+                # plan key the way a lambda factory does), or
+                # present at only one: the two instances were not
+                # delivered the same binding.
+                def desc(c):
+                    if c is None:
+                        return "absent"
+                    return f"{c[0]} {c[1]!r}"
+                diffs.append((pname, "cross", desc(ec), desc(sc)))
+        return diffs
+
+    def _warn_sibling_bindings(self, parent, attr, call_node, site,
+                               existing):
+        """S3 guard (sibling plan-sharing program, stage 1): warn
+        on a key-hit site whose bindings differ in value from the
+        shared plan's - the site silently runs with the plan's
+        bindings. Only a site whose instance exists in this tree
+        can warn: a config-guarded site whose guard is off has no
+        instance to silence (BPU's l2 under the default config).
+        Identical-value siblings (IEW's IQ clusters, Scoreboard
+        x11) stay silent by the same value test. Sites the S1
+        stage acts on never reach here - their warning retired
+        with the delivery."""
+        if site.instance is None:
+            return
+        diffs = self._sibling_diffs(parent, site, existing)
+        if not diffs:
+            return
+        detail = ", ".join(
+            f"{p} (plan: {ev}, this site: {sv})"
+            for p, _kind, ev, sv in diffs)
+        self.diags.add_warning(
+            parent.info, call_node, f"{parent.cls_name}.construct",
+            f"subcomponent {attr!r} ({site.cls_name}) at "
+            f"{site.path} shares the plan built for the instance "
+            f"at {existing.path or '<root>'}, but its construct "
+            f"bindings differ in value: {detail}. One "
+            f"{site.cls_name} plan serves both instances, so this "
+            f"instance silently runs with the plan's bindings "
+            f"(plan-sharing bindings defect; S3 guard - generation "
+            f"is unchanged, the fix is the S1+D+G program)")
+
+    def _sibling_act(self, parent, attr, stmt, site, existing):
+        """S1 acted-on test for a plan-key hit (sibling
+        plan-sharing program, stage 2). The pair is acted on -
+        the site is marked live on the parent (its recorded
+        bindings are delivered at init emission), every
+        textually differing parameter joins the shared plan's
+        no_fold_params (its body reads the value from the
+        _init_state argument instead of the folded literal), and
+        the S3 warning retires - iff ALL of:
+        (i) the site has an instance in this tree and every
+            differing parameter is value-classified at both
+            sites. A gentime or cross-classified difference
+            blocks the pair - above all cfg_entry_factory: a
+            factory is called, not read, its identity already
+            shapes the plan key, and it cannot ride the
+            _init_state arguments (stage F, if ever ruled, is
+            its fix);
+        (ii) the site takes the init arm: its assignment is a
+            top-level statement of the parent's construct. A
+            guarded site's delivery is stage G's;
+        (iii) the field-type gate passes for the site's
+            instance (_elem_types_match, the T2-a gate): a
+            parameter that changes a field type cannot be
+            no-folded, because the Codon class is baked from
+            the first instance.
+        A pair that is not acted on keeps today's emission
+        bit-for-bit and keeps its S3 warning. The no-fold set
+        is driven by TEXTUAL binding difference (the T2-a
+        test), while the decision is driven by the value diff:
+        once a pair is acted on, every parameter whose binding
+        tuple differs must not fold - including parameters
+        whose values the evaluator could not compare, whose
+        own text the init arm now delivers. All plan building
+        completes in build_root before the Emitter reads
+        no_fold_params (once, at emit_init_stmts), so acting
+        here, incrementally at the key hit, needs no post-pass
+        and no recompute."""
+        if site.instance is None:
+            return False
+        diffs = self._sibling_diffs(parent, site, existing)
+        if not diffs:
+            return False
+        if any(kind != "value" for _p, kind, _e, _s in diffs):
+            return False
+        if not (isinstance(stmt, ast.Assign)
+                and any(stmt is s
+                        for s in parent.info.construct_stmts)):
+            return False
+        if not self._elem_types_match(existing, site.instance):
+            return False
+        for p in set(site.bindings) | set(existing.bindings):
+            if site.bindings.get(p) != existing.bindings.get(p):
+                existing.no_fold_params.add(p)
+        parent.sibling_live.add(attr)
+        return True
+
+    def _guard_chain(self, parent, stmt):
+        """The chain of ast.If nodes enclosing a construct
+        statement, outermost first, when the statement is
+        reachable from the parent's top-level construct
+        statements by descending through If bodies and orelse
+        branches ONLY - or None when it is not (a top-level
+        statement itself yields the empty chain). The emitter's
+        guarded delivery (G) replays exactly this chain, so a
+        site enclosed by anything else (a For, a While, a
+        function body) is not G-deliverable: its guard cannot
+        be replayed by descending the top-level statements the
+        emitter walks."""
+        found = None
+
+        def rec(node, chain):
+            nonlocal found
+            if found is not None:
+                return
+            if node is stmt:
+                found = chain
+                return
+            if isinstance(node, ast.If):
+                for s2 in node.body:
+                    rec(s2, chain + [node])
+                for s2 in node.orelse:
+                    rec(s2, chain + [node])
+
+        for top in parent.info.construct_stmts:
+            rec(top, [])
+            if found is not None:
+                break
+        return found
+
+    def _sibling_act_guarded(self, parent, attr, stmt, site,
+                             existing):
+        """G acted-on test for a plan-key hit at a GUARDED site
+        (sibling plan-sharing program, stage 3 - the program's
+        final stage). S1's test (ii) reserves guarded sites for
+        this stage: the site's assignment is nested inside
+        construct-time conditionals, so its delivery cannot be
+        the top-level init arm - the emitter delivers it inside
+        the replayed guard (the same condition expressions the
+        model wrote), as construction + per-site _init_state
+        built from the recorded site bindings. The pair is
+        acted on iff S1's tests (i) and (iii) hold - the site
+        has an instance in this tree, every differing parameter
+        is value-classified at both sites (a gentime or
+        cross-classified difference blocks the pair, above all
+        cfg_entry_factory), and the field-type gate passes
+        (_g_types_match: the T2-a gate with the component-list
+        correction its docstring records) -
+        and the site is reachable by If-descent alone
+        (_guard_chain): the emitter replays exactly that chain,
+        so any other enclosure keeps the warning and today's
+        emission bit-for-bit. Acted on: the same consequences
+        as S1 - every textually differing parameter joins the
+        shared plan's no_fold_params, the site is marked live
+        (sibling_live, so any fold path that reaches it
+        delivers the recorded bindings) and guarded_live (the
+        guarded surgery's target set) - and the S3 warning
+        retires. The no-fold registration is performed HERE,
+        at the key hit: the S1+D pricing provision that guarded
+        sites' parameters would already sit in no_fold_params
+        was not in the landed S1 code (its test (ii) returns
+        before the registration loop), so G registers them
+        itself as part of acting."""
+        if site.instance is None:
+            return False
+        diffs = self._sibling_diffs(parent, site, existing)
+        if not diffs:
+            return False
+        if any(kind != "value" for _p, kind, _e, _s in diffs):
+            return False
+        chain = self._guard_chain(parent, stmt)
+        if not chain:
+            return False
+        if not self._g_types_match(existing, site.instance):
+            return False
+        for p in set(site.bindings) | set(existing.bindings):
+            if site.bindings.get(p) != existing.bindings.get(p):
+                existing.no_fold_params.add(p)
+        parent.sibling_live.add(attr)
+        parent.guarded_live.add(attr)
+        return True
+
+    def _g_types_match(self, sub, inst):
+        """The field-type gate for a guarded pair (G): the T2-a
+        gate (_elem_types_match) with one correction the
+        flagship pair forces. The unmodified gate compares raw
+        elaborated value types for every field, but a field the
+        plan has classified as a component list is not carried
+        in the plan's field types at all - component-list
+        resolution deletes it (the elements are separate
+        sub-plans, gated per element by T2's own resolution) -
+        so the comparison reads the plan side as UNKNOWN and
+        refuses EVERY pair whose child holds a component list,
+        BTBv2CL's banks above all, for a reason unrelated to
+        the differing parameters. Here a component-list field
+        is compared structurally instead: the site instance's
+        element count must equal the plan's resolved count (a
+        differing count IS a structural difference - the shared
+        plan declares exactly the plan instance's elements).
+        Every other field compares exactly as the T2-a gate
+        compares it."""
+        info = sub.info
+        for name, stmt in info.fields:
+            val = stmt.value
+            if isinstance(val, ast.Name) and val.id in sub.gentime:
+                continue
+            if name in sub.component_lists:
+                if not hasattr(inst, name):
+                    return False
+                try:
+                    n = len(getattr(inst, name))
+                except TypeError:
+                    return False
+                if n != sub.component_lists[name]["count"]:
+                    return False
+                continue
+            if hasattr(inst, name):
+                t = value_type(getattr(inst, name))
+                decl = None
+                if isinstance(val, ast.Call) \
+                        and isinstance(val.func, ast.Name) \
+                        and val.func.id in info.closures:
+                    decl = Inference._declared_ret(
+                        info.closures[val.func.id])
+                if decl is not None:
+                    t = decl
+            else:
+                t = UNKNOWN
+            if t != sub.field_types.get(name, UNKNOWN):
+                return False
+        return True
 
     def _register_attach_wiring(self, plan):
         """Attach methods (M4): a construct call
@@ -2579,6 +4005,59 @@ class Translator:
                 return (lv == rv) == isinstance(test.ops[0], ast.Eq)
         return False
 
+    def _guard_value(self, plan, test, _depth=0):
+        """The definitive boolean value of a construct guard for
+        this plan, or None when not determinable: literals, plan
+        bindings, comparisons and boolean combinations over
+        generation-time integers, and s-fields whose defining
+        assignment is itself such an expression (a derived config
+        flag, e.g. s.cfg_has_int = cfg_num_int_regs > 0)."""
+        if isinstance(test, ast.Constant):
+            if isinstance(test.value, (bool, int)):
+                return bool(test.value)
+            return None
+        if isinstance(test, ast.UnaryOp) \
+                and isinstance(test.op, ast.Not):
+            v = self._guard_value(plan, test.operand, _depth)
+            return None if v is None else not v
+        if isinstance(test, ast.BoolOp):
+            vals = [self._guard_value(plan, v, _depth)
+                    for v in test.values]
+            if isinstance(test.op, ast.And):
+                if any(v is False for v in vals):
+                    return False
+                return True if all(v is True for v in vals) else None
+            if any(v is True for v in vals):
+                return True
+            return False if all(v is False for v in vals) else None
+        if isinstance(test, ast.Compare) and len(test.ops) == 1:
+            lv = self._gentime_int(plan, test.left)
+            rv = self._gentime_int(plan, test.comparators[0])
+            if lv is None or rv is None:
+                return None
+            op = test.ops[0]
+            if isinstance(op, ast.Eq):
+                return lv == rv
+            if isinstance(op, ast.NotEq):
+                return lv != rv
+            if isinstance(op, ast.Lt):
+                return lv < rv
+            if isinstance(op, ast.LtE):
+                return lv <= rv
+            if isinstance(op, ast.Gt):
+                return lv > rv
+            if isinstance(op, ast.GtE):
+                return lv >= rv
+            return None
+        v = self._binding_int(plan, test)
+        if v is not None:
+            return bool(v)
+        if _depth < 2 and is_s_attr(test):
+            stmt = plan.info.field_nodes.get(test.attr)
+            if stmt is not None:
+                return self._guard_value(plan, stmt.value, _depth + 1)
+        return None
+
     def _expand_ifc_chain(self, decl, base, segs, i):
         out = []
         if base[0] == "name":
@@ -2597,6 +4076,620 @@ class Translator:
             else:
                 out.append(sgi)
         return out
+
+    def _gentime_int(self, plan, expr, _depth=0):
+        """The integer value of a generation-time expression:
+        literals, names / s-attributes bound by the plan (following
+        field indirection: s._cfg_x = <param expr>), class
+        constants, and integer arithmetic over those. None when
+        not determinable."""
+        if isinstance(expr, ast.Constant) \
+                and isinstance(expr.value, int) \
+                and not isinstance(expr.value, bool):
+            return expr.value
+        if isinstance(expr, ast.UnaryOp) \
+                and isinstance(expr.op, ast.USub):
+            v = self._gentime_int(plan, expr.operand, _depth)
+            return -v if v is not None else None
+        if isinstance(expr, ast.BinOp) and isinstance(
+                expr.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv,
+                          ast.Mod)):
+            l = self._gentime_int(plan, expr.left, _depth)
+            r = self._gentime_int(plan, expr.right, _depth)
+            if l is None or r is None:
+                return None
+            if isinstance(expr.op, ast.Add):
+                return l + r
+            if isinstance(expr.op, ast.Sub):
+                return l - r
+            if isinstance(expr.op, ast.Mult):
+                return l * r
+            if r == 0:
+                return None
+            if isinstance(expr.op, ast.FloorDiv):
+                return l // r
+            return l % r
+        v = self._binding_int(plan, expr)
+        if v is not None:
+            return v
+        if _depth < 2 and is_s_attr(expr):
+            stmt = plan.info.field_nodes.get(expr.attr)
+            if stmt is not None and isinstance(
+                    stmt.value, (ast.Name, ast.Attribute,
+                                 ast.Constant, ast.BinOp)):
+                return self._gentime_int(plan, stmt.value, _depth + 1)
+        return None
+
+    def _runtime_written_fields(self, info):
+        """The s-attributes rebound (Assign/AugAssign) in any of
+        the class's runtime bodies - update blocks, construct-
+        local defs and factories, plain class methods. A field
+        NOT in this set is bound once, in construct, and never
+        rebound afterwards: a construction-time constant, whose
+        captured-by-value and read-through-s meanings coincide.
+        Cached on the info; computed from extracted bodies only,
+        which are complete before any plan is built."""
+        cached = getattr(info, "_runtime_written", None)
+        if cached is not None:
+            return cached
+        written = set()
+        bodies = [node for _, node in info.blocks.values()]
+        bodies += list(info.closures.values())
+        bodies += list(info.factories.values())
+        bodies += list(info.class_candidates.values())
+        for node in bodies:
+            written |= s_attrs_assigned(node)
+        info._runtime_written = written
+        return written
+
+    def _factory_s_arg_ok(self, plan, expr):
+        """T1 admissibility of an s-rooted factory argument: the
+        expression is a single s.<attr> naming a declared field
+        of the class that is bound in construct and never rebound
+        in any runtime body (a cfg field - e.g. FUPool's
+        s.cfg_fu_opclasses_int, built from a construct parameter
+        by a construct-local helper and read-only thereafter).
+        Substituting it leaves a field read in the synthetic
+        closure, which returns the very object the Python
+        closure captured, because the field is never rebound.
+        A runtime state field (rebound in a block or method),
+        a method name, an undeclared attribute, or a deeper
+        s-rooted chain is NOT admissible and keeps refusing -
+        the mechanism never substitutes a guess."""
+        if not is_s_attr(expr):
+            return False
+        info = plan.info
+        if expr.attr not in info.field_nodes:
+            return False
+        return expr.attr not in self._runtime_written_fields(info)
+
+    def _fold_gentime(self, plan, expr):
+        """Fold a factory call-site argument to a Constant when it
+        is a generation-time integer expression; return the
+        expression unchanged when it is already admissible to
+        factory substitution (a constant, a plain name, a non-s
+        attribute, or - T1 - an s-rooted cfg field per
+        _factory_s_arg_ok); None when neither."""
+        v = self._gentime_int(plan, expr)
+        if v is not None:
+            return ast.Constant(value=v)
+        if isinstance(expr, (ast.Constant, ast.Name)):
+            return expr
+        if isinstance(expr, ast.Attribute):
+            root = expr
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id != "s":
+                return expr
+            if self._factory_s_arg_ok(plan, expr):
+                return expr
+        return None
+
+    def _fold_factory_call(self, plan, call):
+        args = []
+        for a in call.args:
+            f = self._fold_gentime(plan, a)
+            if f is None:
+                return None
+            args.append(f)
+        kws = []
+        for k in call.keywords:
+            if k.arg is None:
+                return None
+            f = self._fold_gentime(plan, k.value)
+            if f is None:
+                return None
+            kws.append(ast.keyword(arg=k.arg, value=f))
+        call.args, call.keywords = args, kws
+        return call
+
+    def _resolve_factory_for(self, plan, info, ename, kind, call):
+        """ModelInfo._resolve_factory, plan-side: the factory def
+        may already have been consumed into info.factories by an
+        earlier plan, and a synthetic closure already registered
+        under this element's name (same name => same literal
+        bindings, which the element name encodes) is reused."""
+        fname = call.func.id
+        synth = f"{fname}__{ename}" + ("__rdy" if kind == "rdy"
+                                       else "")
+        known = getattr(info, "_callee_synths", None)
+        if known is None:
+            known = info._callee_synths = set()
+        if synth in known:
+            return ("fn", synth)
+        fnode = info.closures.get(fname)
+        if fnode is None:
+            fnode = info.factories.get(fname)
+        if fnode is None or (call.keywords and any(
+                k.arg is None for k in call.keywords)):
+            return None
+        if any(isinstance(a, ast.Starred) for a in call.args):
+            return None
+        params = [a.arg for a in fnode.args.args] \
+            + [a.arg for a in fnode.args.kwonlyargs]
+        defaults = {}
+        da = fnode.args.defaults
+        for a, d in zip(fnode.args.args[len(fnode.args.args)
+                                        - len(da):], da):
+            defaults[a.arg] = d
+        for a, d in zip(fnode.args.kwonlyargs, fnode.args.kw_defaults):
+            if d is not None:
+                defaults[a.arg] = d
+        bindings = {}
+        for name, val in zip(params, call.args):
+            bindings[name] = val
+        for kw in call.keywords:
+            bindings[kw.arg] = kw.value
+        for name in params:
+            if name not in bindings:
+                if name not in defaults:
+                    return None
+                bindings[name] = defaults[name]
+        for val in bindings.values():
+            if isinstance(val, ast.Constant):
+                continue
+            if isinstance(val, ast.Name):
+                continue
+            if isinstance(val, ast.Attribute):
+                root = val
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id != "s":
+                    continue
+                if isinstance(root, ast.Name) and root.id == "s" \
+                        and self._factory_s_arg_ok(plan, val):
+                    # T1: an s-rooted cfg field substitutes as a
+                    # field read in the synthetic closure.
+                    continue
+            return None
+        inner_defs = [n for n in fnode.body
+                      if isinstance(n, ast.FunctionDef)]
+        # The factory's OWN returns only: a plain ast.walk would
+        # also collect the inner method's returns, and the check
+        # below would fail for every factory whose method returns
+        # a value.
+        returns = []
+
+        def _own(n):
+            for ch in ast.iter_child_nodes(n):
+                if isinstance(ch, (ast.FunctionDef,
+                                   ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                if isinstance(ch, ast.Return):
+                    if ch.value is not None:
+                        returns.append(ch.value)
+                    continue
+                _own(ch)
+
+        _own(fnode)
+        if not returns:
+            return None
+        if len(inner_defs) == 1 and all(
+                isinstance(r, ast.Name) and r.id == inner_defs[0].name
+                for r in returns):
+            # Factory-body locals the inner def captures (plain
+            # single-name assignments outside the inner def, e.g.
+            # _base = _cls_to_base[cls_name]) are replayed at the
+            # head of the synthetic body: the specialization must
+            # carry the factory's own computation, or the captured
+            # names are unknown in it. Any other factory-body
+            # statement shape is outside the mechanism.
+            prefix = []
+            for st in fnode.body:
+                if st is inner_defs[0] \
+                        or isinstance(st, ast.Return):
+                    continue
+                if isinstance(st, ast.Assign) \
+                        and len(st.targets) == 1 \
+                        and isinstance(st.targets[0], ast.Name):
+                    prefix.append(copy.deepcopy(st))
+                    continue
+                return None
+            inner = copy.deepcopy(inner_defs[0])
+            if synth in info.closures:
+                return None
+            inner.name = synth
+            if prefix:
+                inner.body = prefix + inner.body
+            ModelInfo._substitute(inner, bindings)
+            info.closures[synth] = inner
+            known.add(synth)
+            return ("fn", synth)
+        if any(isinstance(st, ast.Assign) for st in fnode.body):
+            return None
+        lambdas = [r for r in returns if isinstance(r, ast.Lambda)]
+        if len(lambdas) == len(returns) and len(lambdas) == 1:
+            lam = copy.deepcopy(lambdas[0])
+            ModelInfo._substitute(lam, bindings)
+            return ("lambda", lam)
+        return None
+
+    def _callee_counts(self, plan, name, decl):
+        """The element counts of a callee-array declaration for
+        this plan: from the elaborated instance (ground truth),
+        cross-checked against counts resolved from the plan's
+        bindings; either source alone suffices, disagreement or
+        indeterminacy does not classify."""
+        dims = decl["dims"]
+        if dims and dims[0][0] == "litcount":
+            return (dims[0][1],)
+        from_inst = None
+        inst = plan.instance
+        if inst is not None and hasattr(inst, name):
+            cur = [getattr(inst, name)]
+            counts, ok = [], True
+            for _ in dims:
+                if not all(isinstance(x, list) for x in cur):
+                    ok = False
+                    break
+                lens = {len(x) for x in cur}
+                if len(lens) != 1:
+                    ok = False
+                    break
+                counts.append(lens.pop())
+                cur = [e for x in cur for e in x]
+            if ok and all(isinstance(e, CalleeIfcCL) for e in cur):
+                from_inst = tuple(counts)
+        from_bind = []
+        for var, bound in dims:
+            c = self._gentime_int(plan, bound)
+            if c is None:
+                from_bind = None
+                break
+            from_bind.append(c)
+        if from_bind is not None:
+            from_bind = tuple(from_bind)
+        if from_inst is not None and from_bind is not None \
+                and from_inst != from_bind:
+            return None
+        counts = from_inst if from_inst is not None else from_bind
+        if counts is None or any(c <= 0 or c > 64 for c in counts):
+            return None
+        return counts
+
+    def _callee_elem_refs(self, plan, decl, idx, ename):
+        """(method_ref, rdy_ref, factory names used) for one
+        callee-array element: the comprehension variables in the
+        element's CalleeIfcCL call are substituted by the
+        element's literal indices, gentime factory arguments are
+        folded, and factory-made refs resolve to synthetic
+        closures. None when any ref is unresolvable."""
+        info = plan.info
+        dims = decl["dims"]
+        if dims and dims[0][0] == "litcount":
+            template, bindings = decl["elt"][idx[0]], {}
+        else:
+            template = decl["elt"]
+            bindings = {var: ast.Constant(value=k)
+                        for (var, _), k in zip(dims, idx)}
+        call = copy.deepcopy(template)
+        if bindings:
+            for k in call.keywords:
+                _substitute_names(k.value, bindings)
+        kw = {k.arg: k.value for k in call.keywords}
+        out, used = [], set()
+        for kind in ("method", "rdy"):
+            node = kw.get(kind)
+            ref = info._ref(node) if node is not None else None
+            if ref is not None and ref[0] == "factory":
+                fcall = ref[1]
+                if self._fold_factory_call(plan, fcall) is None:
+                    return None
+                ref = self._resolve_factory_for(
+                    plan, info, ename, kind, fcall)
+                if ref is None:
+                    return None
+                used.add(fcall.func.id)
+            if ref is not None and ref[0] == "bad":
+                return None
+            out.append(ref)
+        return (out[0], out[1], used)
+
+    def _resolve_factory_ifcs(self, plan):
+        """T1: retry factory-made method=/rdy= refs on direct
+        interfaces that extraction-time resolution degraded to
+        "bad" because a call-site argument is rooted at s.
+        Extraction has no plan, so it cannot tell a cfg field
+        from a state field; with this plan built, _fold_gentime
+        admits an s-rooted argument that names a construct-bound
+        field (_factory_s_arg_ok) and _resolve_factory_for - the
+        gap-2 plan-side specialization - synthesizes the closure
+        exactly as for literal arguments. A ref that still does
+        not resolve keeps its "bad" form and its diagnostic,
+        unchanged. A factory consumed by a successful retry
+        moves from closures to factories, mirroring
+        ModelInfo._resolve_factory_refs, so its body is no
+        longer scanned as a plain helper (the source of the
+        inner def's unknown-parameter problems)."""
+        info = plan.info
+        used = set()
+        for ifc, (mref, rref, stmt) in list(info.interfaces.items()):
+            resolved, changed = [], False
+            for kind, ref in (("method", mref), ("rdy", rref)):
+                if ref is not None and ref[0] == "bad" \
+                        and isinstance(ref[1], ast.Call) \
+                        and isinstance(ref[1].func, ast.Name) \
+                        and (ref[1].func.id in info.closures
+                             or ref[1].func.id in info.factories):
+                    call = copy.deepcopy(ref[1])
+                    if self._fold_factory_call(plan, call) \
+                            is not None:
+                        new_ref = self._resolve_factory_for(
+                            plan, info, ifc, kind, call)
+                        if new_ref is not None:
+                            used.add(ref[1].func.id)
+                            resolved.append(new_ref)
+                            changed = True
+                            continue
+                resolved.append(ref)
+            if changed:
+                info.interfaces[ifc] = (resolved[0], resolved[1],
+                                        stmt)
+        for name in used:
+            if name in info.closures:
+                info.factories[name] = info.closures.pop(name)
+
+    def _resolve_callee_arrays(self, plan):
+        """Callee interface arrays (gap-2): when a callee-array
+        declaration's guards hold for this plan and its dimension
+        counts resolve, register one interface per element under
+        the name the setattr form synthesized - <F>_<i> /
+        <F>_<i>_<j> - with factory-made method/rdy refs
+        specialized per element. The array name leaves the plan's
+        field types: the family is interface surface, not state.
+        Anything unresolvable is not classified and keeps its
+        field problems - the mechanism never guesses."""
+        info = plan.info
+        if not info.callee_array_decls:
+            return
+        import itertools
+        for name, decl in info.callee_array_decls.items():
+            if name not in plan.field_types \
+                    or name in plan.callee_arrays:
+                continue
+            gvals = [self._guard_value(plan, g)
+                     for g in decl["guards"]]
+            if any(v is False for v in gvals):
+                # The declaration's guard is definitively off for
+                # this plan (e.g. an unconfigured register class):
+                # the array does not exist here. It is wiring, not
+                # state, so the field drops rather than reporting
+                # an element-type problem for an absent family.
+                plan.dropped_fields.add(name)
+                continue
+            if not all(v is True for v in gvals):
+                continue
+            counts = self._callee_counts(plan, name, decl)
+            if counts is None:
+                continue
+            elems, used, ok = {}, set(), True
+            for idx in itertools.product(*(range(c) for c in counts)):
+                ename = name + "".join(f"_{k}" for k in idx)
+                got = self._callee_elem_refs(plan, decl, idx, ename)
+                if got is None or got[0] is None:
+                    ok = False
+                    break
+                elems[idx] = (ename, got[0], got[1])
+                used |= got[2]
+            if not ok:
+                continue
+            for idx, (ename, mref, rref) in elems.items():
+                cur = info.interfaces.get(ename)
+                if cur is not None and (
+                        _ref_key(cur[0]) != _ref_key(mref)
+                        or _ref_key(cur[1]) != _ref_key(rref)):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for idx, (ename, mref, rref) in elems.items():
+                if ename not in info.interfaces:
+                    info.interfaces[ename] = (mref, rref, decl["stmt"])
+            for fname in used:
+                if fname in info.closures:
+                    info.factories[fname] = info.closures.pop(fname)
+            plan.callee_arrays[name] = {
+                "counts": counts,
+                "elements": {idx: ename
+                             for idx, (ename, _, _) in elems.items()}}
+            del plan.field_types[name]
+
+    def _call_bindings(self, parent_plan, sub_info, call_node):
+        """(bindings, gentime) for one component construction call,
+        classified exactly as _build_plan classifies a named
+        subcomponent's call; (None, None) when the call carries a
+        **kwargs expansion, which no binding discipline covers."""
+        if any(k.arg is None for k in call_node.keywords):
+            return None, None
+        bindings, gentime = {}, {}
+        pos = list(call_node.args)
+        kw = {k.arg: k.value for k in call_node.keywords}
+        names = [p for p, _ in sub_info.params]
+        for i, a in enumerate(pos):
+            if i < len(names):
+                kw[names[i]] = a
+        for pname, dtext in sub_info.params:
+            if pname in kw:
+                b = self._bind_kwarg(parent_plan, kw[pname])
+                if b[0] == "gentime":
+                    gentime[pname] = b[1]
+                else:
+                    bindings[pname] = b
+            elif dtext is not None:
+                v = self._eval_default(sub_info, dtext)
+                bindings[pname] = ("literal", v) if v is not self._FAIL \
+                    else ("expr", dtext)
+        return bindings, gentime
+
+    def _elem_types_match(self, sub, inst):
+        """The T2 verification gate: an element instance's field
+        types, computed exactly as _build_plan computes the
+        representative element's, must equal the shared plan's -
+        an element whose differing bindings change its structure
+        refuses classification in this parent rather than emitting
+        against a plan that does not describe it."""
+        info = sub.info
+        for name, stmt in info.fields:
+            val = stmt.value
+            if isinstance(val, ast.Name) and val.id in sub.gentime:
+                continue
+            if hasattr(inst, name):
+                t = value_type(getattr(inst, name))
+                decl = None
+                if isinstance(val, ast.Call) \
+                        and isinstance(val.func, ast.Name) \
+                        and val.func.id in info.closures:
+                    decl = Inference._declared_ret(
+                        info.closures[val.func.id])
+                if decl is not None:
+                    t = decl
+            else:
+                t = UNKNOWN
+            if t != sub.field_types.get(name, UNKNOWN):
+                return False
+        return True
+
+    def _resolve_component_lists(self, plan):
+        """Component lists (T2-a): when a component-list
+        declaration's elaborated value is a list of components of
+        the declared element class, the count cross-checks against
+        the folded range bound, and every element instance's field
+        types match the representative element's plan (the
+        verification gate), register one sub-plan per element
+        under <F>_<i> - ordinary sub-plans, so lifecycle, schedule
+        ownership (F3 pass 0) and emission flow unchanged - and
+        record the list as wiring in plan.component_lists. The
+        plan is built ONCE per (parent plan, element class) from
+        element 0; per-element difference is confined to the
+        _init_state arguments, emitted per element site from this
+        plan's own per-element bindings (the one place the
+        plan-sharing bindings defect would bite). Anything
+        unresolvable is not classified and keeps its field type
+        and its schedule warnings - the mechanism never guesses."""
+        info = plan.info
+        if not info.component_list_decls:
+            return
+        for name, decl in info.component_list_decls.items():
+            if name not in plan.field_types \
+                    or name in plan.component_lists:
+                continue
+            inst = plan.instance
+            elems = getattr(inst, name, None) \
+                if inst is not None else None
+            if not isinstance(elems, (list, tuple)) or not elems:
+                continue
+            if not all(isinstance(e, Component) for e in elems):
+                continue
+            elt = decl["elt"]
+            templates = elt if isinstance(elt, list) \
+                else [elt] * len(elems)
+            if len(templates) != len(elems):
+                continue
+            cls0 = info._callable_class(templates[0].func)
+            if cls0 is None or not all(type(e) is cls0
+                                       for e in elems):
+                continue
+            bound = decl["bound"]
+            if isinstance(bound, tuple):
+                if bound[1] != len(elems):
+                    continue
+            else:
+                want = self._gentime_int(plan, bound)
+                if want is not None and want != len(elems):
+                    continue
+            sub_info = self.get_info(cls0)
+            self.scan_module_dataclasses(sub_info)
+            all_bindings, ok = [], True
+            for i, tpl in enumerate(templates):
+                call = copy.deepcopy(tpl)
+                if decl["var"] is not None:
+                    call = _substitute_index_var(
+                        call, decl["var"], i)
+                    if call is None:
+                        ok = False
+                        break
+                b, g = self._call_bindings(plan, sub_info, call)
+                if b is None:
+                    ok = False
+                    break
+                all_bindings.append((b, g))
+            if not ok:
+                continue
+            bindings0, gentime0 = all_bindings[0]
+            if any(g != gentime0 for _, g in all_bindings):
+                # Gentime (factory) bindings are part of the
+                # plan's identity (its entry type is in the key);
+                # elements that differ in them are not one list.
+                continue
+            before = set(self.plans)
+            sub = Plan(self, sub_info, elems[0], bindings0, gentime0,
+                       plan.path + "." + f"{name}_0")
+            created = False
+            if sub.key in self.plans:
+                sub = self.plans[sub.key]
+            else:
+                self.plans[sub.key] = sub
+                created = True
+                self._build_plan(sub)
+            if not all(self._elem_types_match(sub, e) for e in elems):
+                if created:
+                    # Roll back the subtree this resolution built:
+                    # an unreferenced plan would still be scanned
+                    # and would report its problems in this tree.
+                    # Nothing built earlier can reference the new
+                    # plans (references are fixed when a plan is
+                    # built, and this subtree did not exist then);
+                    # a later sibling that needs one rebuilds it.
+                    for k in [k for k in self.plans
+                              if k not in before]:
+                        del self.plans[k]
+                continue
+            # The shared plan's _init_state body must read a
+            # parameter from its argument, not from a folded
+            # literal, whenever a per-element binding for it
+            # differs from the plan's own binding - whether the
+            # elements differ among themselves or the plan was
+            # first built from another instance's bindings (the
+            # plan-sharing bindings defect, at body level): the
+            # per-element sites pass the right value, and the body
+            # now uses it. (Boundary: such a parameter must not
+            # feed a generation-time fold inside the child's
+            # bodies - the in-tree differing parameters,
+            # cfg_bank_id / cfg_tid, are pure stored values.)
+            for b, _g in all_bindings:
+                for p in set(b) | set(sub.bindings):
+                    if b.get(p) != sub.bindings.get(p):
+                        sub.no_fold_params.add(p)
+            for i in range(len(elems)):
+                plan.sub_plans[f"{name}_{i}"] = sub
+            plan.component_lists[name] = {
+                "count": len(elems), "child": sub,
+                "elements": [f"{name}_{i}" for i in range(len(elems))],
+                "bindings": all_bindings,
+                "factory": decl["factory"],
+                "loop_stmt": decl.get("loop_stmt"),
+                "dyn": decl.get("dyn")}
+            del plan.field_types[name]
 
     def _resolve_ifc_arrays(self, plan):
         info = plan.info
@@ -2902,6 +4995,40 @@ class Inference:
             args=node.args, keywords=node.keywords)
         return self._call_type(synth, plan, locals_)
 
+    def _callee_array_call_type(self, node, plan, locals_):
+        """Type a call reaching a callee-array element through an
+        s-rooted subscripted chain (s.<sub>.<F>[i]... or the plan's
+        own <F>[i]...), by recording the arguments on the element's
+        signature - the addressed element for literal indices,
+        every element for a variable index (all elements share the
+        factory, hence the signature)."""
+        got = _resolve_callee_chain(plan, node.func)
+        if got is None:
+            return None
+        tplan, name, slices, rdy, arr = got
+        if rdy:
+            return BOOL
+        elems = arr["elements"]
+        if all(isinstance(sl, ast.Constant)
+               and isinstance(sl.value, int) for sl in slices):
+            idx = tuple(sl.value for sl in slices)
+            targets = [elems[idx]] if idx in elems else []
+        else:
+            targets = [elems[k] for k in sorted(elems)]
+        if not targets:
+            return None
+        ret = None
+        for ename in targets:
+            mref = tplan.info.interfaces[ename][0]
+            if mref and mref[0] == "fn" \
+                    and mref[1] in tplan.info.closures:
+                self._record_args(
+                    tplan.method_sigs, ename,
+                    tplan.info.closures[mref[1]], plan, locals_,
+                    list(node.args), _kw(node))
+                ret = tplan.method_sigs[ename][1]
+        return ret if ret is not None else UNKNOWN
+
     def _ifc_call_type(self, node, plan, locals_):
         """Type an interface-array call by typing the call of its
         wired target (arm 0 for a dispatch array: sibling instances
@@ -3150,6 +5277,10 @@ class Inference:
             a = node.attr
             if a in plan.field_types:
                 return plan.field_types[a]
+            if a in plan.component_lists:
+                return ("list", ("component",
+                                 plan.component_lists[a]
+                                 ["child"].key))
             if a in plan.info.constants:
                 return value_type(plan.info.constants[a])
             if a in plan.sub_plans:
@@ -3165,6 +5296,10 @@ class Inference:
             if sub is not None:
                 if node.attr in sub.field_types:
                     return sub.field_types[node.attr]
+                if node.attr in sub.component_lists:
+                    return ("list", ("component",
+                                     sub.component_lists[node.attr]
+                                     ["child"].key))
                 if node.attr in sub.info.constants:
                     return value_type(sub.info.constants[node.attr])
                 if node.attr in sub.backref_fields:
@@ -3186,6 +5321,10 @@ class Inference:
             if sub is not None:
                 if node.attr in sub.field_types:
                     return sub.field_types[node.attr]
+                if node.attr in sub.component_lists:
+                    return ("list", ("component",
+                                     sub.component_lists[node.attr]
+                                     ["child"].key))
                 if node.attr in sub.sub_plans:
                     return ("component", sub.sub_plans[node.attr].key)
                 if node.attr in sub.backref_fields:
@@ -3209,6 +5348,10 @@ class Inference:
         func = node.func
         if plan is not None and plan.ifc_arrays:
             t = self._ifc_call_type(node, plan, locals_)
+            if t is not None:
+                return t
+        if plan is not None:
+            t = self._callee_array_call_type(node, plan, locals_)
             if t is not None:
                 return t
         if plan is not None and plan.callback_fields:
@@ -3565,6 +5708,8 @@ class Inference:
             attrs.setdefault(a, UNKNOWN)
         for a in info.subcomponents:
             attrs.setdefault(a, UNKNOWN)
+        for a, lst in cur.component_lists.items():
+            attrs[a] = ("list", ("component", lst["child"].key))
         for a in info.constants:
             attrs.setdefault(a, UNKNOWN)
         for a in info.closures:
@@ -4223,6 +6368,8 @@ class Scanner:
             self._check_interfaces(plan)
             self._check_fields(plan)
             self._check_ifc_uses(plan)
+            self._check_callee_uses(plan)
+            self._check_component_list_uses(plan)
             for ctx, node in plan.all_bodies():
                 self.scan_body(plan, node, ctx)
         rp = getattr(self.tr, "root_plan", None)
@@ -4268,6 +6415,10 @@ class Scanner:
             if name in plan.aliases:
                 continue
             if name in plan.ifc_arrays:
+                continue
+            if name in plan.callee_arrays:
+                continue
+            if name in plan.component_lists:
                 continue
             if name in plan.backref_fields:
                 continue
@@ -4334,6 +6485,109 @@ class Scanner:
                         f"interface array {n.attr} is used as data; "
                         f"the dialect reaches it only through an "
                         f"indexed call or .rdy()")
+
+    def _check_component_list_uses(self, plan):
+        """Component lists are wiring: the owner's bodies may
+        reach an element only through a subscript immediately
+        consumed by an attribute - a method call or a field read
+        on the element. The list itself as data (len(), iteration,
+        assignment, passing it on) and an element used as a value
+        (returned, stored, compared) are outside the dialect: the
+        list has no runtime existence in the engine, where the
+        elements are separate fields.
+
+        Three T2-b forms are the same reach, one step removed,
+        and are exempt exactly when the shared qualification
+        analyses accept them (the Rewriter rewrites precisely the
+        accepted forms, so exemption and lowering agree): a local
+        alias bound to an element reference and used only through
+        attributes; direct iteration over the list whose variable
+        is such an alias; and a getattr by the list's recorded
+        dynamic registration name, consumed by an attribute."""
+        info = plan.info
+        if not plan.component_lists:
+            return
+        lists = set(plan.component_lists)
+        dyn_map = {n: lst["dyn"] for n, lst in
+                   plan.component_lists.items() if lst.get("dyn")}
+        for ctx, node in plan.all_bodies():
+            params = {a.arg for a in node.args.args} | \
+                {a.arg for a in node.args.kwonlyargs}
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+            _drop, _subs, alias_ok = _clist_alias_analysis(
+                node.body, params, lists)
+            iter_ok = _clist_iter_loops(node.body, lists)
+            list_attrs, subs_ok = set(), set()
+            for n in ast.walk(node):
+                if isinstance(n, ast.Subscript) \
+                        and is_s_attr(n.value) \
+                        and n.value.attr in plan.component_lists:
+                    list_attrs.add(id(n.value))
+                if isinstance(n, ast.Attribute) \
+                        and isinstance(n.value, ast.Subscript):
+                    subs_ok.add(id(n.value))
+                if isinstance(n, ast.For) and id(n) in iter_ok:
+                    # The iteration itself: the s.<F> in iter
+                    # position of a qualifying loop is the reach,
+                    # not a data use.
+                    list_attrs.add(id(n.iter))
+            if dyn_map:
+                _nodes, parents, _in, _bd = _clist_body_index(
+                    node.body)
+                for n in ast.walk(node):
+                    if _clist_dyn_getattr(n, dyn_map) is not None:
+                        p = parents.get(id(n))
+                        if isinstance(p, ast.Attribute) \
+                                and p.value is n:
+                            # Statically resolved, like the
+                            # introspection calls: the call and
+                            # its func name both stand down.
+                            self._resolved.add(id(n))
+                            self._resolved_names.add(id(n.func))
+            for n in ast.walk(node):
+                if is_s_attr(n) and n.attr in plan.component_lists \
+                        and id(n) not in list_attrs:
+                    self.diags.add(
+                        OUT_OF_DIALECT, info, n, ctx,
+                        f"component list {n.attr} is used as data; "
+                        f"the dialect reaches its elements only "
+                        f"through an indexed method call or field "
+                        f"read (the list is wiring, not a value)")
+                elif isinstance(n, ast.Subscript) \
+                        and is_s_attr(n.value) \
+                        and n.value.attr in plan.component_lists \
+                        and id(n) not in subs_ok \
+                        and id(n) not in alias_ok:
+                    self.diags.add(
+                        OUT_OF_DIALECT, info, n, ctx,
+                        f"an element of component list "
+                        f"{n.value.attr} is used as a value; the "
+                        f"dialect reaches an element only through "
+                        f"a method call or a field read on it")
+
+    def _check_callee_uses(self, plan):
+        """Callee arrays are interface surface: the owner's own
+        bodies never reach them - callers reach the elements
+        through wiring, and the root's elements through the
+        export surface. Any reference to the array in a body of
+        the owning component is a data use, outside the
+        dialect."""
+        info = plan.info
+        if not plan.callee_arrays:
+            return
+        for ctx, node in plan.all_bodies():
+            for n in ast.walk(node):
+                if is_s_attr(n) and n.attr in plan.callee_arrays:
+                    self.diags.add(
+                        OUT_OF_DIALECT, info, n, ctx,
+                        f"callee array {n.attr} is used as data in "
+                        f"the owner's body; its elements are "
+                        f"reached by callers through wiring or by "
+                        f"the root export surface, never read by "
+                        f"the owner")
 
     def _check_export_types(self, plan):
         """Exports are emitted only for the root's interfaces, in
@@ -4920,6 +7174,12 @@ class Rewriter(ast.NodeTransformer):
         return node
 
     def visit_For(self, node):
+        unrolled = self._try_unroll_list_iter(node)
+        if unrolled is not None:
+            return unrolled
+        unrolled = self._try_unroll_list_loop(node)
+        if unrolled is not None:
+            return unrolled
         if self.env is None:
             return self.generic_visit(node)
         node.iter = self.visit(node.iter)
@@ -5079,6 +7339,9 @@ class Rewriter(ast.NodeTransformer):
                     return ast.Constant(value=v[2])
                 if v[0] == "default":
                     return node.args[2]
+        dyn = self._rewrite_dyn_getattr(node)
+        if dyn is not None:
+            return dyn
         folded = self._try_fold(node)
         if folded is not None:
             return folded
@@ -5110,7 +7373,22 @@ class Rewriter(ast.NodeTransformer):
         if plan.ifc_arrays:
             rw_node = self._rewrite_ifc_call(node, plan)
             if rw_node is not None:
-                return rw_node
+                # A pass lowering can land on a callee-array
+                # element (the rewritten func is a subscripted
+                # chain): lower that in turn.
+                rw2 = self._rewrite_callee_call(rw_node, plan)
+                if rw2 is not None:
+                    return rw2
+                # Or on a component-list element (a wired target
+                # through a bank list): lower that in turn.
+                rw3 = self._rewrite_component_list_call(rw_node, plan)
+                return rw3 if rw3 is not None else rw_node
+        rw_node = self._rewrite_callee_call(node, plan)
+        if rw_node is not None:
+            return rw_node
+        rw_node = self._rewrite_component_list_call(node, plan)
+        if rw_node is not None:
+            return rw_node
         if isinstance(func, ast.Attribute) and is_s_attr(func):
             a = func.attr
             if a in info.connections:
@@ -5154,7 +7432,16 @@ class Rewriter(ast.NodeTransformer):
         if arr["kind"] == "pass":
             expr = _chain_ast(arr["template"], sub.slice)
             if rdy:
-                expr.attr = expr.attr + "_rdy"
+                if isinstance(expr, ast.Attribute):
+                    expr.attr = expr.attr + "_rdy"
+                else:
+                    # The wired target is a callee-array element
+                    # (the chain ends in a subscript): keep the
+                    # .rdy form for the callee-array lowering,
+                    # which maps it to <element>_rdy / the
+                    # dispatcher's _rdy form.
+                    expr = ast.Attribute(value=expr, attr="rdy",
+                                         ctx=ast.Load())
                 node.args, node.keywords = [], []
             node.func = expr
             return node
@@ -5167,8 +7454,268 @@ class Rewriter(ast.NodeTransformer):
             node.keywords = []
         return node
 
+    def _rewrite_callee_call(self, node, plan):
+        """Lower a call reaching a callee-array element through a
+        subscripted chain. A literal index rewrites to the
+        element's own method (s.<sub>.<F>_<i>); a variable index
+        rewrites to the owning component's generated dispatcher
+        (_cal_<F>), with the indices flattened row-major into one
+        linear index argument. A .rdy() call maps likewise to
+        <element>_rdy / _cal_<F>_rdy."""
+        got = _resolve_callee_chain(plan, node.func)
+        if got is None:
+            return None
+        tplan, name, slices, rdy, arr = got
+        parts = _callee_chain_parts(node.func)
+        hops = parts[0]
+        base = ast.Name(id="s", ctx=ast.Load())
+        for hop in hops:
+            base = ast.Attribute(value=base, attr=hop, ctx=ast.Load())
+        if all(isinstance(sl, ast.Constant)
+               and isinstance(sl.value, int) for sl in slices):
+            idx = tuple(sl.value for sl in slices)
+            ename = arr["elements"].get(idx)
+            if ename is None:
+                return None
+            node.func = ast.Attribute(
+                value=base, attr=ename + ("_rdy" if rdy else ""),
+                ctx=ast.Load())
+            if rdy:
+                node.args, node.keywords = [], []
+            return node
+        counts = arr["counts"]
+        lin = slices[0]
+        for d in range(1, len(slices)):
+            lin = ast.BinOp(
+                left=ast.BinOp(left=lin, op=ast.Mult(),
+                               right=ast.Constant(value=counts[d])),
+                op=ast.Add(), right=slices[d])
+        node.func = ast.Attribute(
+            value=base, attr="_cal_" + name + ("_rdy" if rdy else ""),
+            ctx=ast.Load())
+        node.args = [lin] + (list(node.args) if not rdy else [])
+        if rdy:
+            node.keywords = []
+        return node
+
+    def _rewrite_dyn_getattr(self, node):
+        """getattr(s, f"<pre>{<idx>}<suf>") naming a component-list
+        element by its dynamic registration name (T2-b): the name
+        is an alias of the element, so the call becomes the
+        element reference s.<F>[<idx>] itself, and the ordinary
+        subscript forms (literal lowering in visit_Attribute, the
+        dispatcher in _rewrite_component_list_call) apply to
+        whatever consumes it. Only the exact pattern recorded at
+        classification matches - no other dynamic name resolves
+        here, and the Scanner exempts precisely these calls."""
+        if self.plan is None:
+            return None
+        dyn_map = {n: lst["dyn"] for n, lst in
+                   self.plan.component_lists.items()
+                   if lst.get("dyn")}
+        if not dyn_map:
+            return None
+        got = _clist_dyn_getattr(node, dyn_map)
+        if got is None:
+            return None
+        lname, idx = got
+        return ast.Subscript(
+            value=ast.Attribute(
+                value=ast.Name(id="s", ctx=ast.Load()),
+                attr=lname, ctx=ast.Load()),
+            slice=idx, ctx=ast.Load())
+
+    def _rewrite_component_list_call(self, node, plan):
+        """Lower a call reaching a component-list element through
+        a subscripted chain. A literal index rewrites to the
+        element field's own method (s.<...>.<F>_<i>.<method>); a
+        variable index rewrites to the owning component's
+        generated dispatcher (_lst_<F>_<method>), which selects
+        the element. A .rdy() call maps likewise to
+        <method>_rdy / _lst_<F>_<method>_rdy (interface methods
+        only - a helper has no rdy form)."""
+        got = _resolve_component_chain(plan, node.func)
+        if got is None:
+            # visit_Attribute may already have lowered a literal
+            # subscript to the element field (s.<F>_<i>.<method>):
+            # that form is already correct for a plain call, but a
+            # trailing .rdy() names no method on the element - the
+            # element's rdy form is <method>_rdy.
+            low = _resolve_lowered_component_chain(plan, node.func)
+            if low is None:
+                return None
+            owner, name, _i, method, rdy, hops = low
+            if not rdy:
+                return None
+            if method not in owner.component_lists[name] \
+                    ["child"].info.interfaces:
+                return None
+            base = ast.Name(id="s", ctx=ast.Load())
+            for hop in hops + [owner.component_lists[name]
+                               ["elements"][_i]]:
+                base = ast.Attribute(value=base, attr=hop,
+                                     ctx=ast.Load())
+            node.func = ast.Attribute(
+                value=base, attr=method + "_rdy", ctx=ast.Load())
+            node.args, node.keywords = [], []
+            return node
+        owner, name, slice_, method, rdy, hops = got
+        lst = owner.component_lists[name]
+        child = lst["child"]
+        if rdy and method not in child.info.interfaces:
+            return None
+        base = ast.Name(id="s", ctx=ast.Load())
+        for hop in hops[:-1]:
+            base = ast.Attribute(value=base, attr=hop,
+                                 ctx=ast.Load())
+        if isinstance(slice_, ast.Constant) \
+                and isinstance(slice_.value, int) \
+                and not isinstance(slice_.value, bool):
+            i = slice_.value
+            if i < 0 or i >= lst["count"]:
+                return None
+            node.func = ast.Attribute(
+                value=ast.Attribute(value=base,
+                                    attr=lst["elements"][i],
+                                    ctx=ast.Load()),
+                attr=method + ("_rdy" if rdy else ""),
+                ctx=ast.Load())
+            if rdy:
+                node.args, node.keywords = [], []
+            return node
+        node.func = ast.Attribute(
+            value=base,
+            attr=f"_lst_{name}_{method}" + ("_rdy" if rdy else ""),
+            ctx=ast.Load())
+        node.args = [slice_] + (list(node.args) if not rdy else [])
+        if rdy:
+            node.keywords = []
+        return node
+
+    def _lower_list_subscript(self, sub):
+        """The element-field chain for a literal-index component-
+        list subscript (s.<...>.<F>[<i>] -> s.<...>.<F>_<i>), or
+        None for any other subscript."""
+        if self.plan is None:
+            return None
+        got = _list_subscript_owner(self.plan, sub)
+        if got is None:
+            return None
+        owner, name, hops = got
+        sl = sub.slice
+        if not (isinstance(sl, ast.Constant)
+                and isinstance(sl.value, int)
+                and not isinstance(sl.value, bool)):
+            return None
+        lst = owner.component_lists[name]
+        if sl.value < 0 or sl.value >= lst["count"]:
+            return None
+        out = ast.Name(id="s", ctx=ast.Load())
+        for hop in hops[:-1]:
+            out = ast.Attribute(value=out, attr=hop, ctx=ast.Load())
+        return ast.Attribute(value=out,
+                             attr=lst["elements"][sl.value],
+                             ctx=ast.Load())
+
+    def _try_unroll_list_iter(self, node):
+        """Unroll direct iteration over a component list (T2-b):
+        for <x> in s.<F>: ... - Emitter.rewritten_body tagged the
+        loops _clist_iter_loops qualifies (the variable is a pure
+        element alias: every use an attribute base, no use outside
+        the loop); each iteration is emitted with the alias
+        replaced by the literal element reference, after which the
+        ordinary literal-index forms apply."""
+        if self.plan is None or self.init_mode:
+            return None
+        lname = getattr(node, "_clist_iter", None)
+        if lname is None or lname not in self.plan.component_lists:
+            return None
+        lst = self.plan.component_lists[lname]
+        var = node.target.id
+        out = []
+        for k in range(lst["count"]):
+            sub = ast.Subscript(
+                value=ast.Attribute(
+                    value=ast.Name(id="s", ctx=ast.Load()),
+                    attr=lname, ctx=ast.Load()),
+                slice=ast.Constant(value=k), ctx=ast.Load())
+            for stmt in node.body:
+                st = _subst_iter_var(copy.deepcopy(stmt), var, sub)
+                out.append(self.visit(st))
+        return out
+
+    def _try_unroll_list_loop(self, node):
+        """Unroll a generation-time range loop whose body reaches
+        a component-list element by the loop variable: the bound
+        folds to a literal through the plan's bindings, and each
+        iteration is emitted with the variable replaced by the
+        literal index, after which the element forms are the
+        ordinary literal-index forms. Returns the unrolled
+        statement list, or None when the loop is not of this
+        shape (the variable is rebound or captured inside the
+        body, the bound does not fold, or no element access uses
+        the variable)."""
+        if self.plan is None or self.inf is None or self.init_mode:
+            return None
+        if node.orelse or not isinstance(node.target, ast.Name):
+            return None
+        it = node.iter
+        if not (isinstance(it, ast.Call)
+                and isinstance(it.func, ast.Name)
+                and it.func.id == "range" and len(it.args) == 1):
+            return None
+        var = node.target.id
+        bound = self.inf.tr._gentime_int(self.plan, it.args[0])
+        if bound is None or bound <= 0 or bound > 64:
+            return None
+
+        def captured(n):
+            if isinstance(n, ast.Name) and n.id == var \
+                    and isinstance(n.ctx, ast.Store):
+                return True
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                              ast.Lambda, ast.ListComp, ast.SetComp,
+                              ast.DictComp, ast.GeneratorExp)):
+                return any(isinstance(x, ast.Name) and x.id == var
+                           for x in ast.walk(n))
+            return False
+
+        uses = False
+        for stmt in node.body:
+            for n in ast.walk(stmt):
+                if captured(n):
+                    return None
+                if isinstance(n, ast.Subscript) \
+                        and isinstance(n.slice, ast.Name) \
+                        and n.slice.id == var \
+                        and _list_subscript_owner(self.plan, n) \
+                        is not None:
+                    uses = True
+        if not uses:
+            return None
+        out = []
+        for k in range(bound):
+            for stmt in node.body:
+                st = _substitute_index_var(copy.deepcopy(stmt),
+                                           var, k)
+                if st is None:
+                    return None
+                out.append(self.visit(st))
+        return out
+
     def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Subscript):
+            lowered = self._lower_list_subscript(node.value)
+            if lowered is not None:
+                node.value = lowered
         node = self.generic_visit(node)
+        if isinstance(node.value, ast.Subscript):
+            # A rewrite below (the dynamic-name getattr, T2-b) may
+            # have produced the element subscript during the
+            # visit: lower a literal index the same way.
+            lowered = self._lower_list_subscript(node.value)
+            if lowered is not None:
+                node.value = lowered
         folded = self._try_fold(node)
         if folded is not None:
             return folded
@@ -5221,6 +7768,142 @@ class Rewriter(ast.NodeTransformer):
 # Schedules + reset coverage (Translator methods)
 # ----------------------------------------------------------------------
 
+def _tr_sched_owners(root_plan, dut):
+    """Schedule pass 0 support: attribute every block function
+    in the elaborated tree to its owning component instance,
+    exactly.
+
+    PyMTL3 assigns a construct-nested block onto its instance
+    (s.up_commit = up_commit), so a walk of the tree recording
+    callable attributes by identity attributes every such
+    function with no heuristics. The walk also records each
+    component's attribute path, recursing into lists/tuples/
+    dicts of components: list-held children (the BTB banks) are
+    components too - they simply have no plan, which is what
+    makes them the warning residue in build_schedules.
+
+    Returns (fn_owner, inst_path, plan_for): fn_owner maps
+    id(fn) -> (instance, path); inst_path maps id(instance) ->
+    path; plan_for(instance) -> Plan or None, resolved by the
+    plan's own instance, then by attribute path through the plan
+    tree, then by class (a config-absent child's plan is typed
+    from an oracle instance of the same class - T1 - so instance
+    identity alone cannot always find it)."""
+    fn_owner = {}
+    inst_path = {}
+
+    def walk(inst, path):
+        if id(inst) in inst_path:
+            return
+        inst_path[id(inst)] = path
+        for nm, val in vars(inst).items():
+            if callable(val) and not isinstance(val, Component):
+                fn_owner.setdefault(id(val), (inst, path))
+            if isinstance(val, Component):
+                walk(val, f"{path}.{nm}")
+            elif isinstance(val, (list, tuple)):
+                for i, elt in enumerate(val):
+                    if isinstance(elt, Component):
+                        walk(elt, f"{path}.{nm}[{i}]")
+            elif isinstance(val, dict):
+                for k, elt in val.items():
+                    if isinstance(elt, Component):
+                        walk(elt, f"{path}.{nm}[{k!r}]")
+
+    walk(dut, "")
+    plans = list(root_plan.tr.plans.values())
+    cache = {}
+
+    def plan_for(inst):
+        if id(inst) in cache:
+            return cache[id(inst)]
+        plan = None
+        for p in plans:
+            if p.instance is inst:
+                plan = p
+                break
+        if plan is None:
+            parts = [q for q in inst_path.get(id(inst), "").split(".")
+                     if q]
+            node = root_plan if parts else None
+            for part in parts:
+                if node is None or "[" in part:
+                    node = None
+                    break
+                node = node.sub_plans.get(part)
+            plan = node
+        if plan is None:
+            cands = [p for p in plans if p.info.cls is type(inst)]
+            if len(cands) == 1:
+                plan = cands[0]
+        cache[id(inst)] = plan
+        return plan
+
+    return fn_owner, inst_path, plan_for
+
+
+def _tr_sched_fn_owner(fn, fn_owner):
+    """The component instance a schedule function belongs to:
+    by attribute identity (construct-nested blocks), by __self__
+    (bound methods - class-level @update models), or by the
+    captured construct parameter s (a block closure's owner is
+    the s it closes over). None when unattributable."""
+    ent = fn_owner.get(id(fn))
+    if ent is not None:
+        return ent[0]
+    self_obj = getattr(fn, "__self__", None)
+    if isinstance(self_obj, Component):
+        return self_obj
+    closure = getattr(fn, "__closure__", None)
+    if closure:
+        for var, cell in zip(fn.__code__.co_freevars, closure):
+            if var != "s":
+                continue
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, Component):
+                return val
+    return None
+
+
+def _tr_owner_engine_path(root_plan, inst_path):
+    """Translate an elaborated instance path ('' for the root,
+    '.a.b[2].c') into the generated engine's access path
+    ('.a.b_2.c'): a plain segment descends the plan tree's
+    sub_plans; a name[i] segment resolves through the plan's
+    component_lists to the element field the emitter declares.
+    None when a segment cannot be translated (a dict-key
+    segment, or a segment with no sub-plan): the caller then
+    forms the legacy ownerless dispatch key."""
+    if not inst_path:
+        return ""
+    node = root_plan
+    out = []
+    for part in inst_path.split("."):
+        if not part:
+            continue
+        m = re.match(r"^([A-Za-z_]\w*)\[(\d+)\]$", part)
+        if m is not None:
+            lst = node.component_lists.get(m.group(1))
+            if lst is None:
+                return None
+            i = int(m.group(2))
+            if i >= len(lst["elements"]):
+                return None
+            seg = lst["elements"][i]
+        elif "[" in part:
+            return None
+        else:
+            seg = part
+        node = node.sub_plans.get(seg)
+        if node is None:
+            return None
+        out.append(seg)
+    return "".join("." + s for s in out)
+
+
 def _tr_build_schedules(self, root_plan, dut):
     sched = getattr(dut, "_sched", None)
     if sched is None or not hasattr(sched, "schedule_ff"):
@@ -5232,6 +7915,7 @@ def _tr_build_schedules(self, root_plan, dut):
               ("update", sched.update_schedule)]
     self.block_ids = {}
     self.schedules = {}
+    fn_owner, inst_path, plan_for = _tr_sched_owners(root_plan, dut)
     ok = True
     for phase, fns in phases:
         ids = []
@@ -5239,19 +7923,71 @@ def _tr_build_schedules(self, root_plan, dut):
             nm = getattr(fn, "__name__", "?")
             key = None
             mod = getattr(fn, "__module__", None)
-            for plan in self.plans.values():
-                if nm in plan.info.blocks \
-                        and mod == plan.info.module.__name__:
-                    key = (plan.key, nm)
-                    break
+            owner = _tr_sched_fn_owner(fn, fn_owner)
+            owner_plan = plan_for(owner) if owner is not None else None
+            # Pass 0: ownership. The owner's own plan carries the
+            # block - inherited blocks included, since extraction
+            # merges base-construct statements into the subclass
+            # plan - whatever module the block's text lives in.
+            # Pass 1's module arm can never agree for an inherited
+            # block (base module vs subclass module), which is
+            # what pushed every inherited block onto the name-only
+            # fallback and, in composed trees, onto foreign plans.
+            if owner_plan is not None and nm in owner_plan.info.blocks:
+                # D (sibling plan-sharing program, stage 2): the
+                # key keeps the entry's owner, which pass 0 has
+                # already attributed - two instances sharing one
+                # plan get distinct ids, and run_blk dispatches
+                # each entry to its own instance instead of the
+                # plan's first instance. Id assignment stays
+                # first-encounter, so a (plan, block) met with a
+                # single owner keeps its historical id. When the
+                # owner's engine path cannot be derived, the key
+                # carries None and the arm renders the plan's
+                # path, as before.
+                epath = None
+                if owner is not None and id(owner) in inst_path:
+                    epath = _tr_owner_engine_path(
+                        root_plan, inst_path[id(owner)])
+                key = (owner_plan.key, nm, epath)
             if key is None:
                 for plan in self.plans.values():
-                    if nm in plan.info.blocks:
-                        key = (plan.key, nm)
+                    if nm in plan.info.blocks \
+                            and mod == plan.info.module.__name__:
+                        key = (plan.key, nm, None)
+                        break
+            if key is None and owner is not None:
+                # Restricted fallback: a name-only bind is
+                # legitimate only when the winning plan's class
+                # is the owner's class or one of its base classes.
+                # Anything else would run a foreign body on a
+                # foreign instance while the entry's own block
+                # never runs.
+                for plan in self.plans.values():
+                    if nm in plan.info.blocks \
+                            and plan.info.cls in type(owner).__mro__:
+                        key = (plan.key, nm, None)
                         break
             if key is None and ("buffer" in nm
                                 or (mod or "").startswith("pymtl3")
                                 or _is_clk_reset_net_writer(fn)):
+                key = "__flip__"
+            if key is None and owner is not None:
+                # The owner is a real component but no plan can
+                # carry its block - a list-held child (the BTB
+                # banks) until component-list emission (T2)
+                # lands. Warn (E' class: never refuses) and drop
+                # the entry: a foreign body running in its slot,
+                # the old fallback's outcome, is strictly worse
+                # than the block not running.
+                self.diags.add_warning(
+                    root_plan.info, None, f"schedule {phase}[{idx}]",
+                    f"schedule function {nm!r} belongs to "
+                    f"{type(owner).__name__} at "
+                    f"{inst_path.get(id(owner)) or '<root>'}, which "
+                    f"has no plan in this tree (a list-held "
+                    f"component); the block does not run in the "
+                    f"generated engine")
                 key = "__flip__"
             if key is None:
                 self.diags.add(
@@ -5268,13 +8004,26 @@ def _tr_build_schedules(self, root_plan, dut):
     return ok
 
 
+# GenDAGPass net-writer name grammar (pymtl3 GenDAGPass): the
+# sanitized writer repr plus the fanout suffix __<all_fanout>_<fanout>,
+# e.g. s_clk__1_0, s_stores_pending_ext__2_0.
+_NET_WRITER_NAME_RE = re.compile(r"^s_.*__\d+_\d+$")
+
+
 def _is_clk_reset_net_writer(fn):
-    """PyMTL3 net-writer closures for the clk/reset nets: generated
-    code, __module__ None, synthetic 'Net (writer is ...' filename.
-    Kernel no-ops for the engine (the tick IS the clock edge; reset
-    goes through the generated reset path). Narrow on purpose."""
+    """PyMTL3 net-writer closures: generated code, __module__ None,
+    synthetic 'Net (writer is ...' filename. Kernel no-ops for the
+    engine (the tick IS the clock edge; reset goes through the
+    generated reset path; a pass-through net's writer is a bare
+    signal the engine represents structurally). Narrow on purpose:
+    the name arm — the clk/reset prefixes, or the general
+    GenDAGPass grammar s_...__<int>_<int> — must agree with BOTH
+    the module arm and the filename arm. A model block always has
+    a real module and a real .py filename, so it can never satisfy
+    all three arms at once."""
     nm = getattr(fn, "__name__", "") or ""
-    if not (nm.startswith("s_clk__") or nm.startswith("s_reset__")):
+    if not (nm.startswith("s_clk__") or nm.startswith("s_reset__")
+            or _NET_WRITER_NAME_RE.match(nm)):
         return False
     if getattr(fn, "__module__", None) is not None:
         return False
@@ -5346,11 +8095,50 @@ class Emitter:
 
     def rewritten_body(self, plan, node, rename_self, arg_types=None):
         body = [copy.deepcopy(b) for b in node.body]
+        if plan is not None and plan.component_lists:
+            # Component-list body forms (T2-b): substitute element
+            # aliases (the Scanner exempted exactly the qualifying
+            # ones, by the same analysis) and tag qualifying
+            # direct-iteration loops for the Rewriter's unroll.
+            lists = set(plan.component_lists)
+            params = {a.arg for a in node.args.args} | \
+                {a.arg for a in node.args.kwonlyargs}
+            if node.args.vararg:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                params.add(node.args.kwarg.arg)
+            drop, load_subs, _ex = _clist_alias_analysis(
+                body, params, lists)
+            if drop or load_subs:
+                body = _apply_clist_aliases(body, drop, load_subs)
+            iters = _clist_iter_loops(body, lists)
+            if iters:
+                by_id = {}
+
+                def index(n):
+                    by_id[id(n)] = n
+                    for ch in ast.iter_child_nodes(n):
+                        index(ch)
+
+                for st in body:
+                    index(st)
+                for fid, lname in iters.items():
+                    if fid in by_id:
+                        by_id[fid]._clist_iter = lname
         rw = Rewriter(plan, inf=self.inf,
                       home=plan.info.module if plan is not None
                       else None)
         rw.begin_body(node, arg_types)
-        body = [rw.visit(b) for b in body]
+        # A visit can expand one statement into several (the
+        # component-list loop unrolling): flatten list results.
+        flat = []
+        for b in body:
+            r = rw.visit(b)
+            if isinstance(r, list):
+                flat.extend(r)
+            elif r is not None:
+                flat.append(r)
+        body = flat
         if rename_self:
             body = [RenameS("self").visit(b) for b in body]
         return body
@@ -5525,6 +8313,16 @@ class Emitter:
             parts.append((name, codon_type(t), default))
         return parts
 
+    def _sub_attrs(self, plan):
+        """The attribute names under which this plan's sub-plans
+        are emitted as fields: the named subcomponents, then the
+        component-list elements (T2) - elements are ordinary
+        sub-plans registered under <F>_<i>."""
+        attrs = list(plan.info.subcomponents)
+        for lst in plan.component_lists.values():
+            attrs += [a for a in lst["elements"] if a not in attrs]
+        return attrs
+
     def emit_component(self, plan):
         L, info = self.L, plan.info
         L.append(f"class {plan.key}:")
@@ -5532,13 +8330,15 @@ class Emitter:
                       if n not in plan.dropped_fields
                       and n not in plan.aliases
                       and n not in plan.ifc_arrays
+                      and n not in plan.callee_arrays
+                      and n not in plan.component_lists
                       and n not in plan.backref_fields
                       and n not in plan.backref_tuples
                       and n not in plan.callback_fields]
         all_fields += [(n, t) for n, t in plan.promoted.items()]
         for name, t in all_fields:
             L.append(f"    {name}: {codon_type(t)}")
-        for attr in info.subcomponents:
+        for attr in self._sub_attrs(plan):
             L.append(f"    {attr}: {plan.sub_plans[attr].key}")
         for name, tgt in plan.backref_fields.items():
             sig = _callback_sig(plan, name)
@@ -5554,7 +8354,7 @@ class Emitter:
         L.append("    def __init__(self):")
         for name, t in all_fields:
             L.append(f"        self.{name} = {zero_value(t)}")
-        for attr in info.subcomponents:
+        for attr in self._sub_attrs(plan):
             L.append(f"        self.{attr} = {plan.sub_plans[attr].key}()")
         for name in plan.backref_fields:
             L.append(f"        self.{name} = None")
@@ -5595,21 +8395,112 @@ class Emitter:
                                    plan.rdy_sigs.get(ifc), force_bool=True)
                 if rref[0] == "fn":
                     emitted_closures.add(rref[1])
+        consumed_factories = {lst["factory"]
+                              for lst in plan.component_lists.values()
+                              if lst["factory"]}
         for name, node in plan.helpers().items():
+            if name in consumed_factories:
+                # The factory's body built the component list; the
+                # list is classified and its elements are emitted
+                # as sub-plans, so the verbatim factory - which
+                # constructs the children with kwargs in a body -
+                # is not emitted in this plan.
+                continue
             self.emit_callable(plan, name, ("fn", name),
                                plan.helper_sigs.get(name))
         self._emit_ifc_helpers(plan)
+        self._emit_callee_dispatchers(plan)
+        self._emit_component_list_dispatchers(plan)
         L.append("")
+
+    def _callee_arm(self, plan, arm):
+        """(target plan, element interface name) when an
+        interface-array arm ends at a callee-array element
+        (attribute + literal subscripts); else None."""
+        cur = plan
+        i = 0
+        while i < len(arm):
+            kind, val = arm[i]
+            if kind != "attr":
+                return None
+            if val in cur.callee_arrays:
+                arr = cur.callee_arrays[val]
+                subs, j = [], i + 1
+                while j < len(arm) and arm[j][0] == "sub" \
+                        and arm[j][1][0] == "lit":
+                    subs.append(arm[j][1][1])
+                    j += 1
+                if j != len(arm) or len(subs) != len(arr["counts"]):
+                    return None
+                ename = arr["elements"].get(tuple(subs))
+                return (cur, ename) if ename is not None else None
+            sub = cur.sub_plans.get(val)
+            if sub is None:
+                return None
+            cur = sub
+            i += 1
+        return None
+
+    def _render_arm_chain(self, plan, arm):
+        """Render an interface-array arm as a self-rooted Codon
+        expression; a terminal callee-array element renders as
+        the element's own method name."""
+        out, cur, i = "self", plan, 0
+        while i < len(arm):
+            kind, val = arm[i]
+            if kind == "attr":
+                if cur is not None and val in cur.component_lists \
+                        and i + 1 < len(arm) \
+                        and arm[i + 1][0] == "sub" \
+                        and arm[i + 1][1][0] == "lit":
+                    # A wired target through a component-list
+                    # element: the arm addresses one element, which
+                    # is an ordinary field of the owner.
+                    out += f".{val}_{arm[i + 1][1][1]}"
+                    cur = cur.component_lists[val]["child"]
+                    i += 2
+                    continue
+                if cur is not None and val in cur.callee_arrays:
+                    arr = cur.callee_arrays[val]
+                    subs, j = [], i + 1
+                    while j < len(arm) and arm[j][0] == "sub" \
+                            and arm[j][1][0] == "lit":
+                        subs.append(arm[j][1][1])
+                        j += 1
+                    ename = arr["elements"].get(tuple(subs)) \
+                        if len(subs) == len(arr["counts"]) else None
+                    if ename is not None:
+                        out += f".{ename}"
+                        i = j
+                        continue
+                out += f".{val}"
+                if cur is not None:
+                    cur = cur.sub_plans.get(val)
+                i += 1
+            else:
+                out += f"[{val[1]}]" if val[0] == "lit" else "[_idx]"
+                i += 1
+        return out
 
     def _ifc_target_sig(self, plan, arm):
         """(target plan, callee name, (arg types, ret)) for one
         dispatch arm, walking sub-plans and component fields."""
+        ca = self._callee_arm(plan, arm)
+        if ca is not None:
+            tplan, ename = ca
+            return tplan, ename, tplan.method_sigs.get(ename)
         cur = plan
         segs = arm[:-1]
         i = 0
         while i < len(segs):
             kind, val = segs[i]
             if kind == "attr" and cur is not None:
+                if val in cur.component_lists \
+                        and i + 1 < len(segs) \
+                        and segs[i + 1][0] == "sub":
+                    cur = cur.component_lists[val]["child"]
+                    i += 2
+                    continue
                 if val in cur.sub_plans:
                     cur = cur.sub_plans[val]
                 else:
@@ -5674,9 +8565,7 @@ class Emitter:
                         self.L.append(f"        {kw} _idx == {i}:")
                     else:
                         self.L.append("        else:")
-                    chain = "self" + "".join(
-                        f".{v}" if k == "attr" else f"[{v[1]}]"
-                        for k, v in arm)
+                    chain = self._render_arm_chain(plan, arm)
                     if form == "rdy":
                         call = f"{chain}_rdy()"
                     else:
@@ -5685,6 +8574,161 @@ class Emitter:
                         f"            {'return ' if ret != NONE_T else ''}"
                         f"{call}")
                 self.L.append("")
+
+    def _emit_callee_dispatchers(self, plan):
+        """Variable-index access to a callee array - a caller's
+        index passing through, the callee-side mirror of the
+        _ifc_<name> helpers: one dispatcher per array, an if/elif
+        over the flattened row-major index with one arm per
+        element; likewise for .rdy(). Emitted only when the
+        element signature is fully determined."""
+        import itertools
+        for name, arr in plan.callee_arrays.items():
+            counts = arr["counts"]
+            elems = arr["elements"]
+            first = elems[tuple(0 for _ in counts)]
+            sig = plan.method_sigs.get(first)
+            if sig is None or f"_cal_{name}" in plan.info.interfaces \
+                    or f"_cal_{name}" in plan.info.closures:
+                continue
+            names, defaults = None, []
+            mref = plan.info.interfaces[first][0]
+            if mref is not None and mref[0] == "fn":
+                cnode = plan.info.closures.get(mref[1])
+                if cnode is not None:
+                    names = [a.arg for a in cnode.args.args]
+                    da = cnode.args.defaults
+                    defaults = [None] * (len(names) - len(da)) \
+                        + list(da)
+            if names is None or len(names) != len(sig[0]):
+                names = [f"a{j}" for j in range(len(sig[0]))]
+                defaults = [None] * len(names)
+            has_rdy = any(plan.info.interfaces[e][1] is not None
+                          for e in elems.values())
+            forms = ("method", "rdy") if has_rdy else ("method",)
+            for form in forms:
+                if form == "rdy":
+                    arg_parts, ret, suffix = [], BOOL, "_rdy"
+                    fwd = ""
+                else:
+                    arg_parts = []
+                    for j, an in enumerate(names):
+                        piece = f"{an}: {codon_type(sig[0][j])}"
+                        if j < len(defaults) \
+                                and defaults[j] is not None:
+                            piece += f" = {ast.unparse(defaults[j])}"
+                        arg_parts.append(piece)
+                    ret, suffix = sig[1], ""
+                    fwd = ", ".join(names)
+                ret_ann = f" -> {codon_type(ret)}" \
+                    if ret != NONE_T else ""
+                self.L.append(
+                    f"    def _cal_{name}{suffix}(self, _idx: int"
+                    + (", " + ", ".join(arg_parts) if arg_parts
+                       else "")
+                    + f"){ret_ann}:")
+                idxs = list(itertools.product(
+                    *(range(c) for c in counts)))
+                for pos, idx in enumerate(idxs):
+                    lin = 0
+                    for d, k in enumerate(idx):
+                        lin = lin * counts[d] + k
+                    kw = "if" if pos == 0 else "elif"
+                    if pos == len(idxs) - 1 and len(idxs) > 1:
+                        kw = "else"
+                    if kw != "else":
+                        self.L.append(f"        {kw} _idx == {lin}:")
+                    else:
+                        self.L.append("        else:")
+                    ename = elems[idx]
+                    if form == "rdy":
+                        call = f"self.{ename}_rdy()"
+                    else:
+                        call = f"self.{ename}({fwd})"
+                    self.L.append(
+                        f"            {'return ' if ret != NONE_T else ''}"
+                        f"{call}")
+                self.L.append("")
+
+    def _emit_component_list_dispatchers(self, plan):
+        """Variable-index access to a component list - one
+        dispatcher per (list, method) on the OWNING plan (the
+        _cal_ precedent): an if/elif over the index with one arm
+        per element, forwarding to the element field's own
+        method; likewise for an interface's .rdy(). Emitted only
+        when the element signature is fully determined. Targets
+        are the child's interface methods and its construct-local
+        helpers - the two callable kinds a body can invoke on an
+        element."""
+        for name, lst in plan.component_lists.items():
+            child = lst["child"]
+            elems = lst["elements"]
+            cands = []
+            for ifc, (mref, rref, _) in child.info.interfaces.items():
+                if mref is not None and mref[0] == "fn":
+                    cands.append((ifc, child.method_sigs.get(ifc),
+                                  child.info.closures.get(mref[1]),
+                                  rref is not None))
+            for hname, sig in child.helper_sigs.items():
+                cands.append((hname, sig,
+                              child.info.closures.get(hname), False))
+            for method, sig, cnode, has_rdy in cands:
+                if sig is None:
+                    continue
+                if f"_lst_{name}_{method}" in plan.info.interfaces \
+                        or f"_lst_{name}_{method}" \
+                        in plan.info.closures:
+                    continue
+                names, defaults = None, []
+                if cnode is not None:
+                    names = [a.arg for a in cnode.args.args]
+                    da = cnode.args.defaults
+                    defaults = [None] * (len(names) - len(da)) \
+                        + list(da)
+                if names is None or len(names) != len(sig[0]):
+                    names = [f"a{j}" for j in range(len(sig[0]))]
+                    defaults = [None] * len(names)
+                forms = ("method", "rdy") if has_rdy else ("method",)
+                for form in forms:
+                    if form == "rdy":
+                        arg_parts, ret, suffix = [], BOOL, "_rdy"
+                        fwd = ""
+                    else:
+                        arg_parts = []
+                        for j, an in enumerate(names):
+                            piece = f"{an}: {codon_type(sig[0][j])}"
+                            if j < len(defaults) \
+                                    and defaults[j] is not None:
+                                piece += f" = {ast.unparse(defaults[j])}"
+                            arg_parts.append(piece)
+                        ret, suffix = sig[1], ""
+                        fwd = ", ".join(names)
+                    ret_ann = f" -> {codon_type(ret)}" \
+                        if ret != NONE_T else ""
+                    self.L.append(
+                        f"    def _lst_{name}_{method}{suffix}"
+                        f"(self, _idx: int"
+                        + (", " + ", ".join(arg_parts) if arg_parts
+                           else "")
+                        + f"){ret_ann}:")
+                    for pos, eattr in enumerate(elems):
+                        kw = "if" if pos == 0 else "elif"
+                        if pos == len(elems) - 1 and len(elems) > 1:
+                            kw = "else"
+                        if kw != "else":
+                            self.L.append(
+                                f"        {kw} _idx == {pos}:")
+                        else:
+                            self.L.append("        else:")
+                        if form == "rdy":
+                            call = f"self.{eattr}.{method}_rdy()"
+                        else:
+                            call = f"self.{eattr}.{method}({fwd})"
+                        self.L.append(
+                            f"            "
+                            f"{'return ' if ret != NONE_T else ''}"
+                            f"{call}")
+                    self.L.append("")
 
     def emit_callable(self, plan, emit_name, ref, sig, force_bool=False):
         body, node = self.closure_body(
@@ -5768,7 +8812,7 @@ class Emitter:
             | set(info.port_fields))
         self._init_env = {}
         for name, b in plan.bindings.items():
-            if b[0] == "literal":
+            if b[0] == "literal" and name not in plan.no_fold_params:
                 self._init_env[name] = b[1]
         for name in plan.gentime:
             self._init_env[name] = _GENTIME
@@ -5777,6 +8821,16 @@ class Emitter:
             if isinstance(stmt, ast.FunctionDef):
                 continue
             if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(stmt, ast.For) and any(
+                    stmt is lst.get("loop_stmt")
+                    for lst in plan.component_lists.values()):
+                # The component-list construction loop (T2-b):
+                # construction, f-string setattr and append are
+                # the declaration - the elements were constructed
+                # at the list's init assignment above, and the
+                # loop itself initializes nothing else (any other
+                # statement in it would have refused the shape).
                 continue
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
                     and is_s_attr(stmt.targets[0]):
@@ -5791,7 +8845,13 @@ class Emitter:
                         f"        self.{attr} = {sub.key}()")
                     cb_rhs = self._cb_param_rhs(plan, sub, attr)
                     kwargs = []
-                    for pname, b in sub.bindings.items():
+                    bind_src = sub.bindings
+                    if attr in plan.sibling_live:
+                        # S1: an acted-on sibling site is
+                        # delivered its own recorded bindings,
+                        # not the shared plan's.
+                        bind_src = plan.site_bindings[attr][0]
+                    for pname, b in bind_src.items():
                         if pname in cb_rhs:
                             kwargs.append(f"{pname}={cb_rhs[pname]}")
                             continue
@@ -5819,8 +8879,32 @@ class Emitter:
                     continue
                 if attr in plan.ifc_arrays:
                     continue
+                if attr in plan.callee_arrays:
+                    continue
+                if attr in plan.component_lists:
+                    # The declaration built the list; the elements
+                    # are constructed here, per element site, with
+                    # this plan's own per-element bindings - the
+                    # factory statement itself is not replayed.
+                    lst = plan.component_lists[attr]
+                    for i, eattr in enumerate(lst["elements"]):
+                        self._emit_sub_construction(
+                            plan, eattr, lst["bindings"][i][0])
+                    emitted_any = True
+                    continue
                 self._emit_init_stmt(plan, stmt)
                 emitted_any = True
+                continue
+            if isinstance(stmt, ast.AugAssign) \
+                    and isinstance(stmt.op, ast.FloorDiv) \
+                    and _s_chain(stmt.target) \
+                    and _s_chain(stmt.value):
+                # A signal connection (s.<...> //= s.<...>): in
+                # construct, //= is PyMTL3's connect operator, so
+                # this declares wiring, not an initializer. The
+                # net's member fields are separate storage in the
+                # mirror (all exposed in fields.json); emitting the
+                # statement verbatim would be a floordiv.
                 continue
             if isinstance(stmt, ast.AugAssign) \
                     and is_s_attr(stmt.target) \
@@ -5872,13 +8956,26 @@ class Emitter:
                 emitted_any = True
                 continue
             if isinstance(stmt, ast.If):
+                selected = self._fold_selected_if(plan, stmt)
+                if selected is not None:
+                    for s2 in selected:
+                        self._emit_sub_construction(
+                            plan, s2.targets[0].attr)
+                        emitted_any = True
+                    continue
                 folded = self._fold_init_if(plan, stmt)
                 if folded is not None:
                     for s2 in folded:
-                        self._emit_init_stmt(plan, s2)
+                        if not self._g_emit_folded(plan, s2):
+                            self._emit_init_stmt(plan, s2)
                         emitted_any = True
                     continue
-            self._emit_init_stmt(plan, stmt)
+            surgeried = self._g_surgeried(plan, stmt)
+            if surgeried is not None:
+                for s2 in surgeried:
+                    self._emit_init_stmt(plan, s2)
+            else:
+                self._emit_init_stmt(plan, stmt)
             emitted_any = True
         if not emitted_any:
             self.L.append("        pass")
@@ -5891,6 +8988,47 @@ class Emitter:
         if v is None:
             return None
         return stmt.body if v else stmt.orelse
+
+    def _fold_selected_if(self, plan, stmt):
+        """An init-path If whose branches assign a config-selected
+        subcomponent attribute (T1): the plan's selection, made in
+        _build_plan from the elaborated instance, decides the
+        branch at generation time — the unselected class has no
+        plan in this tree and must not be named in _init_state.
+        Returns the taken branch's Assign statements when every
+        statement in both branches assigns a candidate attribute
+        and exactly one branch assigns the selected class for
+        every attribute it assigns; else None (generic emission,
+        as before)."""
+        info = plan.info
+        if not info.subcomponent_candidates:
+            return None
+        taken = None
+        for br in (stmt.body, stmt.orelse):
+            if not br:
+                continue
+            for s2 in br:
+                if not (isinstance(s2, ast.Assign)
+                        and len(s2.targets) == 1
+                        and is_s_attr(s2.targets[0])
+                        and s2.targets[0].attr
+                        in info.subcomponent_candidates):
+                    return None
+            match = True
+            for s2 in br:
+                attr = s2.targets[0].attr
+                sub = plan.sub_plans.get(attr)
+                cls = info._callable_class(s2.value.func) \
+                    if isinstance(s2.value, ast.Call) else None
+                if sub is None or cls is None \
+                        or cls.__name__ != sub.cls_name:
+                    match = False
+                    break
+            if match:
+                if taken is not None:
+                    return None  # both branches match: ambiguous
+                taken = br
+        return taken
 
     def _cb_wiring_rhs(self, plan, sub, fname, ochain):
         base = "self" + "".join(f".{a}" for a in ochain)
@@ -5911,12 +9049,18 @@ class Emitter:
                     plan, sub, fname, ochain)
         return out
 
-    def _emit_sub_construction(self, plan, attr):
+    def _emit_sub_construction(self, plan, attr, bindings=None):
         sub = plan.sub_plans[attr]
+        if bindings is None and attr in plan.sibling_live:
+            # S1: an acted-on sibling site reached with no
+            # explicit bindings (the setattr-declared form) is
+            # delivered its own recorded bindings.
+            bindings = plan.site_bindings[attr][0]
         self.L.append(f"        self.{attr} = {sub.key}()")
         cb_rhs = self._cb_param_rhs(plan, sub, attr)
         kwargs = []
-        for pname, b in sub.bindings.items():
+        for pname, b in (sub.bindings if bindings is None
+                         else bindings).items():
             if pname in cb_rhs:
                 kwargs.append(f"{pname}={cb_rhs[pname]}")
                 continue
@@ -5934,6 +9078,195 @@ class Emitter:
                 rhs = self._cb_wiring_rhs(
                     plan, plan.sub_plans[attr], fname, ochain)
                 self.L.append(f"        self.{attr}.{fname} = {rhs}")
+
+    # -- G: guarded-site delivery (sibling plan-sharing, stage 3) --
+    # A subcomponent site under a construct-time guard replays
+    # verbatim in _init_state today: the whole If is unparsed by
+    # _emit_init_stmt, so the site appears as a kwargs
+    # construction (self.l2 = BTBv2CL(cfg_num_sets=...)) that
+    # Codon cannot accept - the mirror class's __init__ takes no
+    # arguments - and, for a plan-sharing pair, delivers the
+    # plan's bindings text rather than the site's own. G
+    # replaces exactly the site's Assign, inside a copy of the
+    # guard statement, with construction + _init_state built
+    # from the site's recorded bindings; the guard and every
+    # other statement replay through the unchanged pipeline, so
+    # the emitted text differs from today's only at the sites.
+
+    def _g_site_stmts(self, plan, attr):
+        """The replacement statements for a guarded site, as AST
+        in the site's own construct terms (s-rooted): the
+        construction and the _init_state call carrying the
+        site's recorded bindings, with kwargs built exactly as
+        _emit_sub_construction builds its text (callback-
+        parameter substitutions included, gentime bindings
+        excluded - they never ride _init_state). The caller's
+        replay pipeline rewrites the nodes with the rest of the
+        guarded statement, so an expression binding renders
+        identically to the verbatim kwargs it replaces."""
+        sub = plan.sub_plans[attr]
+        bindings = plan.site_bindings[attr][0]
+        cb_rhs = self._cb_param_rhs(plan, sub, attr)
+        keywords = []
+        for pname, b in bindings.items():
+            if pname in cb_rhs:
+                v = ast.parse(cb_rhs[pname], mode="eval").body
+            elif b[0] == "literal":
+                v = ast.parse(repr(b[1]), mode="eval").body
+            elif b[0] == "expr":
+                v = ast.parse(b[1], mode="eval").body
+            else:
+                continue
+            keywords.append(ast.keyword(arg=pname, value=v))
+
+        def s_attr(name, ctx):
+            return ast.Attribute(value=ast.Name(id="s",
+                                                ctx=ast.Load()),
+                                 attr=name, ctx=ctx)
+
+        out = [ast.Assign(
+            targets=[s_attr(attr, ast.Store())],
+            value=ast.Call(func=ast.Name(id=sub.key,
+                                         ctx=ast.Load()),
+                           args=[], keywords=[])),
+            ast.Expr(value=ast.Call(
+                func=ast.Attribute(value=s_attr(attr, ast.Load()),
+                                   attr="_init_state",
+                                   ctx=ast.Load()),
+                args=[], keywords=keywords))]
+        for cattr, fname, ochain in plan.callback_wiring:
+            if cattr == attr:
+                rhs = self._cb_wiring_rhs(plan, sub, fname,
+                                          ochain)
+                out.append(ast.Assign(
+                    targets=[ast.Attribute(
+                        value=s_attr(attr, ast.Load()), attr=fname,
+                        ctx=ast.Store())],
+                    value=ast.parse(rhs, mode="eval").body))
+        # The replay pipeline unparses the guarded statement, and
+        # the unparser reads source locations: give every new
+        # node the site's own location.
+        src_node = plan.site_stmts.get(attr)
+        if src_node is not None:
+            for st in out:
+                for n in ast.walk(st):
+                    ast.copy_location(n, src_node)
+        return out
+
+    def _g_walk(self, plan, stmts, site_copies):
+        """Process a statement list of the copied guard
+        statement: a copied site Assign is replaced by its
+        delivery statements; a nested selection If is folded to
+        its taken branch (the _fold_selected_if precedent - the
+        unselected class has no plan in this tree and must not
+        be named in _init_state), composing the selection with
+        the replayed guard around it; any other nested If is
+        descended into. All other statements pass through
+        untouched, to be replayed by the usual pipeline."""
+        out = []
+        for st in stmts:
+            attr = site_copies.get(id(st))
+            if attr is not None:
+                out.extend(self._g_site_stmts(plan, attr))
+                continue
+            if isinstance(st, ast.If):
+                selected = self._fold_selected_if(plan, st)
+                if selected is not None:
+                    for s2 in selected:
+                        out.extend(self._g_walk(plan, [s2],
+                                                site_copies))
+                    continue
+                st.body = self._g_walk(plan, st.body, site_copies)
+                st.orelse = self._g_walk(plan, st.orelse,
+                                         site_copies)
+                out.append(st)
+                continue
+            out.append(st)
+        return out
+
+    def _g_surgeried(self, plan, stmt):
+        """The replacement statement list for a top-level
+        construct statement with every deliverable guarded site
+        inside it replaced by its delivery (see _g_walk), or
+        None when the statement contains no such site. Deliverable sites are the
+        plan's acted-on guarded pairs (guarded_live) and its
+        guard-off pair sites (guarded_off); a guarded pair that
+        was not acted on (field-type gate failure, factory
+        difference) is not deliverable - its emission stays
+        bit-for-bit today's and its warning stands. Sites are
+        located by node identity against plan.site_stmts,
+        descending through If statements only - the same
+        reachability _guard_chain certifies at build time."""
+        deliverable = plan.guarded_live | plan.guarded_off
+        if not deliverable or not isinstance(stmt, ast.If):
+            return None
+        wanted = {}
+        for attr in deliverable:
+            node = plan.site_stmts.get(attr)
+            if node is not None:
+                wanted[id(node)] = attr
+        if not wanted:
+            return None
+        found = {}
+
+        def rec(node):
+            if id(node) in wanted:
+                found[id(node)] = wanted[id(node)]
+                return
+            if isinstance(node, ast.If):
+                for s2 in node.body:
+                    rec(s2)
+                for s2 in node.orelse:
+                    rec(s2)
+
+        rec(stmt)
+        if not found:
+            return None
+        dup = copy.deepcopy(stmt)
+        copies = {}
+
+        def pair(a, b):
+            copies[id(a)] = b
+            for ca, cb in zip(ast.iter_child_nodes(a),
+                              ast.iter_child_nodes(b)):
+                pair(ca, cb)
+
+        pair(stmt, dup)
+        site_copies = {id(copies[oid]): attr
+                       for oid, attr in found.items()}
+        # The walk sees the statement itself first, so a
+        # selection If at the head of the guard chain folds
+        # exactly as a nested one does; the result is the
+        # replacement statement list (one statement unless a
+        # head selection folded to its branch).
+        return self._g_walk(plan, [dup], site_copies)
+
+    def _g_emit_folded(self, plan, stmt):
+        """Guarded delivery for one statement of an init If
+        whose test folded at generation time (the _fold_init_if
+        path): the fold consumed the statement's own guard, so
+        a guarded-live site sitting directly in the taken
+        branch is delivered by the plain construction arm, and
+        a nested If carrying deliverable sites goes through
+        the guarded surgery. Returns True when the statement
+        was emitted here. A guard-off site directly in the
+        branch is not delivered here (its guard is the folded
+        one, and the instance is absent from this tree either
+        way) - it replays, as today."""
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                and is_s_attr(stmt.targets[0]) \
+                and stmt.targets[0].attr in plan.guarded_live \
+                and plan.site_stmts.get(
+                        stmt.targets[0].attr) is stmt:
+            self._emit_sub_construction(plan, stmt.targets[0].attr)
+            return True
+        if isinstance(stmt, ast.If):
+            g = self._g_surgeried(plan, stmt)
+            if g is not None:
+                for s2 in g:
+                    self._emit_init_stmt(plan, s2)
+                return True
+        return False
 
     def _emit_init_stmt(self, plan, stmt):
         if _is_ifc_stmt(plan, stmt):
@@ -5998,10 +9331,17 @@ class Emitter:
             self.emit_component(plan)
 
         # ---- blocks as free functions over their own component ----
+        emitted_blocks = set()
         for key, bid in sorted(tr.block_ids.items(),
                                key=lambda kv: kv[1]):
             if key == "__flip__":
                 continue
+            if (key[0], key[1]) in emitted_blocks:
+                # D: one free function per (plan, block); the
+                # per-owner ids all call it, each on its own
+                # instance.
+                continue
+            emitted_blocks.add((key[0], key[1]))
             plan = tr.plans[key[0]]
             kind, node = plan.info.blocks[key[1]]
             L.append(f"def blk_{plan.key}_{key[1]}(s: {plan.key}):")
@@ -6020,8 +9360,14 @@ class Emitter:
                 L.append("        pass")
             else:
                 plan = tr.plans[key[0]]
+                # D: a pass-0 key carries its owner's engine
+                # path - dispatch to that instance, not to the
+                # shared plan's first instance. Ownerless keys
+                # (pass 1 / restricted fallback) render the
+                # plan's path, as before.
+                path = key[2] if key[2] is not None else plan.path
                 L.append(f"        blk_{plan.key}_{key[1]}"
-                         f"(INSTS[h]{plan.path})")
+                         f"(INSTS[h]{path})")
         if first:
             L.append("    pass")
         L.append("")
@@ -6055,15 +9401,23 @@ class Emitter:
         return "\n".join(L) + "\n"
 
     def plan_paths(self):
-        """All (plan, access_expr) pairs in the instance tree."""
+        """All (plan, access_expr) pairs in the instance tree.
+        The access path is accumulated through the traversal,
+        NOT read from plan.path: a plan shared by sibling
+        instances (the plan-sharing family) has ONE canonical
+        path - its first instance's - so rendering plan.path at
+        every occurrence pulses the first instance's reset for
+        all of them and never pulses the others (eng_reset is
+        this method's only consumer). Occurrence paths are the
+        per-instance delivery D's dispatch keys also use."""
         out = []
 
-        def visit(plan):
-            out.append((plan, f"INSTS[h]{plan.path}"))
-            for attr in plan.info.subcomponents:
-                visit(plan.sub_plans[attr])
+        def visit(plan, path):
+            out.append((plan, f"INSTS[h]{path}"))
+            for attr in self._sub_attrs(plan):
+                visit(plan.sub_plans[attr], f"{path}.{attr}")
 
-        visit(self.root)
+        visit(self.root, "")
         return out
 
     def emit_lifecycle(self):
@@ -6192,6 +9546,8 @@ class Emitter:
                 if fname in plan.dropped_fields \
                         or fname in plan.aliases \
                         or fname in plan.ifc_arrays \
+                        or fname in plan.callee_arrays \
+                        or fname in plan.component_lists \
                         or fname in plan.backref_fields \
                         or fname in plan.backref_tuples \
                         or fname in plan.callback_fields:
@@ -6731,6 +10087,20 @@ def _fold_value(node, env):
 # main
 # ----------------------------------------------------------------------
 
+def _block_id_name(k):
+    """fields.json name for a block-id key. Owner-carrying keys
+    (D: (plan, block, owner engine path)) serialize with their
+    path - two ids of one (plan, block) under a single name
+    would collide in the map. Ownerless keys keep the historical
+    Class.block form. No in-repo parser consumes these names
+    (verified by grep over the tree at the S1+D landing)."""
+    if not isinstance(k, tuple):
+        return k
+    if len(k) > 2 and k[2] is not None:
+        return f"{k[0]}.{k[1]}@{k[2]}"
+    return f"{k[0]}.{k[1]}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--module", required=True)
@@ -6825,7 +10195,7 @@ def main():
                 if ifc in root_plan.method_sigs else "none")}
             for ifc in root_plan.info.interfaces},
         "schedules": tr.schedules,
-        "block_ids": {f"{k[0]}.{k[1]}" if isinstance(k, tuple) else k: v
+        "block_ids": {_block_id_name(k): v
                       for k, v in tr.block_ids.items()},
         "reset_covered_fields": {
             p.key: p.covered_fields for p in tr.plans.values()},
