@@ -12,6 +12,13 @@ A parameterized accumulator with a single push channel:
 
 Timing consequence: a value pushed between ticks is visible in
 state_* two ticks later (tick 1 computes next_*, tick 2 commits it).
+
+Output interface: result is a CalleeIfcCL whose rdy() is True exactly
+when a push has committed and its result has not been consumed;
+calling result() returns (total, count) at that commit and clears
+the indication. This is the done-with-result interface the
+equivalence work (../equiv/, EQUIV_PLAN.md Q4) requires of a
+verifiable model.
 """
 
 from pymtl3 import CalleeIfcCL, Component, update_ff, update_once
@@ -37,6 +44,10 @@ class PulseAccumCL(Component):
         s._next_count = 0
         s._next_valid = False
 
+        # Done indication for the result output interface: set by
+        # @update_ff when a push commits, cleared by result()/reset.
+        s._result_valid = False
+
         # ------------------------------------------------------------------
         # Layer 1: CalleeIfcCL methods
         # ------------------------------------------------------------------
@@ -54,6 +65,15 @@ class PulseAccumCL(Component):
             return (s._state_total, s._state_count)
 
         s.read = CalleeIfcCL(method=_read_method, rdy=lambda: True)
+
+        def _result_method():
+            s._result_valid = False
+            return (s._state_total, s._state_count)
+
+        def _result_rdy():
+            return s._result_valid
+
+        s.result = CalleeIfcCL(method=_result_method, rdy=_result_rdy)
 
         # ------------------------------------------------------------------
         # Layer 2: @update_once (combinational next-state computation)
@@ -77,13 +97,15 @@ class PulseAccumCL(Component):
                 s._state_total = 0
                 s._state_count = 0
                 s._next_valid = False
+                s._result_valid = False
             elif s._next_valid:
                 s._state_total = s._next_total
                 s._state_count = s._next_count
                 s._next_valid = False
+                s._result_valid = True
 
     def line_trace(s):
         return (
             f"total={s._state_total} count={s._state_count} "
-            f"pend={int(s._pending_valid)}"
+            f"pend={int(s._pending_valid)} done={int(s._result_valid)}"
         )

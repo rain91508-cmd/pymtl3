@@ -22,14 +22,20 @@ def run_demo():
 
     total, count = dut.read()
     assert (total, count) == (0, 0), f"after reset: {(total, count)}"
+    assert not dut.result.rdy(), "done asserted right after reset"
 
     expected_total = 0
     for i, val in enumerate(SEQ):
         assert dut.push.rdy(), f"push not rdy before push #{i}"
         dut.push(val)
         dut.sim_tick()  # tick 1: @update_once computes next_*
+        assert not dut.result.rdy(), f"done too early after push #{i}"
         dut.sim_tick()  # tick 2: @update_ff commits next_* -> state_*
         expected_total = (expected_total + val) & MASK
+        assert dut.result.rdy(), f"done missing after push #{i}"
+        res = dut.result()
+        assert res == (expected_total, i + 1), f"result {res} after push #{i}"
+        assert not dut.result.rdy(), "done not cleared by result()"
         total, count = dut.read()
         print(
             f"push #{i}: val={val:3d} -> total={total:3d} count={count} "

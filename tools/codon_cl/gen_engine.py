@@ -71,6 +71,8 @@ import dataclasses as dc_mod
 import importlib
 import inspect
 import json
+import os
+import re
 import sys
 
 from pymtl3 import Component, DefaultPassGroup
@@ -78,6 +80,7 @@ from pymtl3 import Component, DefaultPassGroup
 OUT_OF_DIALECT = "OUT_OF_DIALECT"
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 ERROR = "ERROR"
+WARNING = "WARNING"
 
 BUILTINS_OK = {"int", "bool", "abs", "min", "max", "len", "range",
                "print", "str", "float", "enumerate", "zip", "sum",
@@ -126,6 +129,10 @@ def codon_type(t):
         return t[1]
     if k == "tuple":
         return "Tuple[" + ", ".join(codon_type(e) for e in t[1]) + "]"
+    if k == "callable":
+        args, ret = t[1]
+        return (f"Callable[[{', '.join(codon_type(a) for a in args)}], "
+                f"{codon_type(ret)}]")
     return "int"  # unknown defaults to int (CL convention)
 
 
@@ -185,6 +192,154 @@ def unify(a, b):
     return UNKNOWN
 
 
+def type_complete(t):
+    """True when a type carries no UNKNOWN/NONE part anywhere.
+    A partially-known type (e.g. a dict whose value type never
+    resolved) must not be accepted as a field type: emission
+    would silently default the unknown part to int."""
+    if t in (UNKNOWN, NONE_T):
+        return False
+    k = t[0]
+    if k in ("list", "optional"):
+        return type_complete(t[1])
+    if k == "dict":
+        return type_complete(t[1]) and type_complete(t[2])
+    if k == "tuple":
+        # A None slot in a tuple is a determined shape (the slot
+        # is always None), unlike an UNKNOWN part.
+        return all(e == NONE_T or type_complete(e) for e in t[1])
+    return True
+
+
+def type_name(t):
+    """Honest rendering of a Type for diagnostics: unknown parts
+    print as 'unknown'. (codon_type would print int for them -
+    the misstatement the export check exists to prevent.)"""
+    k = t[0]
+    if k in ("int", "bool", "str", "float", "unknown"):
+        return k
+    if k == "none":
+        return "None"
+    if k == "bits":
+        return f"Bits[{t[1]}]"
+    if k == "list":
+        return f"List[{type_name(t[1])}]"
+    if k == "dict":
+        return f"Dict[{type_name(t[1])}, {type_name(t[2])}]"
+    if k == "optional":
+        return f"Optional[{type_name(t[1])}]"
+    if k in ("dataclass", "component"):
+        return t[1]
+    if k == "tuple":
+        return "Tuple[" + ", ".join(type_name(e) for e in t[1]) + "]"
+    if k == "callable":
+        return "callable"
+    return k
+
+
+def _int_like(t):
+    return t[0] in ("int", "bool", "bits")
+
+
+def exportable_arg(t, dcs, caps=None):
+    """True when the export ABI can carry an argument of this type:
+    the emitter flattens scalars, dataclasses (recursively),
+    optionals and tuples into int parameters. A list is carriable
+    only with a proven capacity tree (step A: caps, from the
+    dataclass's default instance - see Translator._dc_list_caps).
+    Anything else - a dict, an unproven list, or a type with an
+    unknown part - falls through to a bare int parameter while the
+    body keeps the real type."""
+    k = t[0]
+    if k in ("int", "bool", "str", "float", "bits"):
+        return True
+    if k == "dataclass":
+        dc = dcs.get(t[1])
+        if dc is None:
+            return False
+        sub = caps[1] if caps and caps[0] == "dc" else {}
+        return all(exportable_arg(ft, dcs, sub.get(fname))
+                   for fname, ft, *_ in dc.fields)
+    if k == "optional":
+        sub = caps[1] if caps and caps[0] == "opt" else None
+        return exportable_arg(t[1], dcs, sub)
+    if k == "tuple":
+        subs = caps[1] if caps and caps[0] == "tuple" \
+            else [None] * len(t[1])
+        return all(exportable_arg(e, dcs, s)
+                   for e, s in zip(t[1], subs))
+    if k == "list":
+        return caps is not None and caps[0] == "list" \
+            and exportable_arg(t[1], dcs, caps[2])
+    return False
+
+
+def exportable_ret_v1(t, dcs):
+    """The pre-A+B return grammar, kept for the emitter's dispatch:
+    shapes exportable here go through the original projection code
+    so their generated exports stay byte-identical."""
+    if t == NONE_T:
+        return True
+    k = t[0]
+    if k in ("int", "bool", "bits"):
+        return True
+    if k == "tuple":
+        return all(e == NONE_T or _int_like(e) for e in t[1])
+    if k == "dataclass":
+        dc = dcs.get(t[1])
+        return dc is not None and all(
+            _int_like(ft) or (ft[0] == "optional" and _int_like(ft[1]))
+            for _, ft, *_ in dc.fields)
+    if k == "optional":
+        inner = t[1]
+        if inner[0] == "dataclass":
+            return exportable_ret_v1(inner, dcs)
+        return _int_like(inner)
+    return False
+
+
+def exportable_ret(t, dcs):
+    """True when the export ABI can carry a return of this type.
+    The A+B grammar (export_abi_pricing.md): the v1 shapes, plus -
+    recursively, at any nested position - dataclass fields and
+    tuple elements that are themselves dataclasses or tuples, and
+    str leaves (projected as length + per-char exports). Optional of a
+    tuple stays refused: the one in-tree case (BAC
+    get_pending_squash) carries a None-typed element, and the
+    shape has no other consumer. Dicts, floats, unknowns and
+    callables stay refused everywhere."""
+    return _exportable_ret(t, dcs, False)
+
+
+def _exportable_ret(t, dcs, nested):
+    if t == NONE_T:
+        return True
+    k = t[0]
+    if k in ("int", "bool", "bits"):
+        return True
+    if k == "str":
+        return nested
+    if k == "tuple":
+        return all(e == NONE_T or _exportable_ret(e, dcs, True)
+                   for e in t[1])
+    if k == "list":
+        # Step A: returns need no capacity proof - the projection
+        # carries the runtime length plus indexed element exports.
+        return _exportable_ret(t[1], dcs, True)
+    if k == "dataclass":
+        dc = dcs.get(t[1])
+        return dc is not None and all(
+            _exportable_ret(ft, dcs, True) for _, ft, *_ in dc.fields)
+    if k == "optional":
+        inner = t[1]
+        if inner[0] == "dataclass":
+            return _exportable_ret(inner, dcs, nested)
+        if inner[0] == "str":
+            return nested
+        return _int_like(inner)
+    return False
+
+
 def value_type(v):
     """Type of an elaborated Python value."""
     if isinstance(v, bool):
@@ -241,8 +396,9 @@ def value_type(v):
 class Diagnostics:
     def __init__(self):
         self.items = []
+        self.warnings = []
 
-    def add(self, category, info, node, context, message):
+    def _item(self, category, info, node, context, message):
         if info is not None and node is not None:
             line = info.model_line(node)
             end = info.model_line(node, end=True)
@@ -252,10 +408,23 @@ class Diagnostics:
             line, end, src, file = None, None, "", info.file
         else:
             line, end, src, file = None, None, "", "<unknown>"
-        self.items.append({
+        return {
             "category": category, "file": file, "line": line,
             "end_line": end, "context": context,
-            "message": message, "source": src})
+            "message": message, "source": src}
+
+    def add(self, category, info, node, context, message):
+        self.items.append(
+            self._item(category, info, node, context, message))
+
+    def add_warning(self, info, node, context, message):
+        """A warning never refuses generation and never counts
+        as a problem: it names a defect the generated artifact
+        carries (e.g. an engine that will not build standalone)
+        while the artifact itself remains usable - parent
+        instantiation, extraction, differential testing."""
+        self.warnings.append(
+            self._item(WARNING, info, node, context, message))
 
     def __len__(self):
         return len(self.items)
@@ -268,22 +437,37 @@ class Diagnostics:
                 f"{len(self.items)} problem(s): " +
                 ", ".join(f"{c}={n}" for c, n in sorted(counts.items())))
         if not self.items:
-            return head + "\nno problems - model is translatable\n"
-        out = [head, ""]
-        order = {ERROR: 0, OUT_OF_DIALECT: 1, NOT_IMPLEMENTED: 2}
-        for d in sorted(self.items,
-                        key=lambda d: (order[d["category"]],
-                                       d["line"] or 0)):
-            loc = d["file"] if d["line"] is None \
-                else f"{d['file']}:{d['line']}"
-            if d["end_line"] and d["end_line"] != d["line"]:
-                loc += f"-{d['end_line']}"
-            out.append(f"[{d['category']}] {loc} ({d['context']})")
-            for ln in d["source"].splitlines():
-                out.append(f"    {ln}")
-            out.append(f"    -> {d['message']}")
-            out.append("")
-        return "\n".join(out)
+            body = head + "\nno problems - model is translatable\n"
+        else:
+            out = [head, ""]
+            order = {ERROR: 0, OUT_OF_DIALECT: 1, NOT_IMPLEMENTED: 2}
+            for d in sorted(self.items,
+                            key=lambda d: (order[d["category"]],
+                                           d["line"] or 0)):
+                loc = d["file"] if d["line"] is None \
+                    else f"{d['file']}:{d['line']}"
+                if d["end_line"] and d["end_line"] != d["line"]:
+                    loc += f"-{d['end_line']}"
+                out.append(f"[{d['category']}] {loc} ({d['context']})")
+                for ln in d["source"].splitlines():
+                    out.append(f"    {ln}")
+                out.append(f"    -> {d['message']}")
+                out.append("")
+            body = "\n".join(out)
+        if self.warnings:
+            sec = [f"{len(self.warnings)} warning(s):", ""]
+            for d in self.warnings:
+                loc = d["file"] if d["line"] is None \
+                    else f"{d['file']}:{d['line']}"
+                if d["end_line"] and d["end_line"] != d["line"]:
+                    loc += f"-{d['end_line']}"
+                sec.append(f"[WARNING] {loc} ({d['context']})")
+                for ln in d["source"].splitlines():
+                    sec.append(f"    {ln}")
+                sec.append(f"    -> {d['message']}")
+                sec.append("")
+            body += "\n" + "\n".join(sec)
+        return body
 
 
 # ----------------------------------------------------------------------
@@ -306,7 +490,41 @@ def assigned_names(node):
             out.add(n.id)
         elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out.add(n.name)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.add(n.name)
     return out
+
+
+def literal_const(v, depth=0):
+    """A module-level value the emitter can fold inline: a scalar,
+    or a flat tuple/list of scalars."""
+    if isinstance(v, (bool, int, float, str)):
+        return True
+    if depth < 2 and isinstance(v, (tuple, list)):
+        return all(literal_const(e, depth + 1) for e in v)
+    return False
+
+
+def literal_node(v):
+    if isinstance(v, tuple):
+        return ast.Tuple(elts=[literal_node(e) for e in v],
+                         ctx=ast.Load())
+    if isinstance(v, list):
+        return ast.List(elts=[literal_node(e) for e in v],
+                        ctx=ast.Load())
+    return ast.Constant(value=v)
+
+
+def bind_type_env(tgt, t, env):
+    """Bind a comprehension/for target's names to type t in env,
+    unpacking tuple targets positionally."""
+    if isinstance(tgt, ast.Name):
+        env[tgt.id] = t
+    elif isinstance(tgt, (ast.Tuple, ast.List)):
+        elems = t[1] if t[0] == "tuple" else ()
+        for i, e in enumerate(tgt.elts):
+            bind_type_env(
+                e, elems[i] if i < len(elems) else UNKNOWN, env)
 
 
 def s_field_of(target):
@@ -497,6 +715,25 @@ def _nested_assign_stmts(stmt):
     return out
 
 
+def _nested_func_defs(stmt):
+    """FunctionDef nodes nested inside a compound statement,
+    without descending into nested function/class definitions."""
+    out = []
+
+    def rec(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.AsyncFunctionDef,
+                                  ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.FunctionDef):
+                out.append(child)
+                continue
+            rec(child)
+
+    rec(stmt)
+    return out
+
+
 def _is_super_construct_call(stmt):
     """True for an expression statement `super().construct(...)`."""
     if not isinstance(stmt, ast.Expr):
@@ -511,6 +748,133 @@ def _is_super_construct_call(stmt):
     return isinstance(inner, ast.Call) \
         and isinstance(inner.func, ast.Name) \
         and inner.func.id == "super"
+
+
+def _chain_of(node):
+    """(base, segments) for an s-rooted or local-rooted attribute
+    chain. base is ("s",) or ("name", id); segments are
+    ("attr", name) / ("sub", ("lit", n) | ("name", id))."""
+    segs = []
+    while True:
+        if isinstance(node, ast.Attribute):
+            segs.append(("attr", node.attr))
+            node = node.value
+        elif isinstance(node, ast.Subscript):
+            sl = node.slice
+            if isinstance(sl, ast.Constant) \
+                    and isinstance(sl.value, int):
+                segs.append(("sub", ("lit", sl.value)))
+            elif isinstance(sl, ast.Name):
+                segs.append(("sub", ("name", sl.id)))
+            else:
+                return None
+            node = node.value
+        elif isinstance(node, ast.Name):
+            segs.reverse()
+            return (("s",) if node.id == "s" else ("name", node.id)), segs
+        else:
+            return None
+
+
+def _chain_ast(segs, idx_expr=None):
+    """An s-rooted AST expression from interface-array chain
+    segments; a ("var",) subscript takes idx_expr."""
+    expr = ast.Name(id="s", ctx=ast.Load())
+    for kind, val in segs:
+        if kind == "attr":
+            expr = ast.Attribute(value=expr, attr=val, ctx=ast.Load())
+        else:
+            sl = idx_expr if val == ("var",) else ast.Constant(
+                value=val[1])
+            expr = ast.Subscript(value=expr, slice=sl, ctx=ast.Load())
+    return expr
+
+
+def _is_ifc_stmt(plan, stmt):
+    """A construct statement that only declares or wires an
+    interface array (nothing to emit: the wiring is resolved at
+    generation time)."""
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+            and is_s_attr(stmt.targets[0]) \
+            and stmt.targets[0].attr in plan.ifc_arrays:
+        return True
+    if isinstance(stmt, ast.AugAssign) \
+            and isinstance(stmt.op, ast.FloorDiv) \
+            and isinstance(stmt.target, ast.Subscript) \
+            and is_s_attr(stmt.target.value) \
+            and stmt.target.value.attr in plan.ifc_arrays:
+        return True
+    if isinstance(stmt, ast.For) and stmt.body and all(
+            _is_ifc_stmt(plan, s2) for s2 in stmt.body):
+        return True
+    return False
+
+
+def _callback_sig(plan, fname):
+    """The (arg types, return type) of a callback field's target
+    method, when the holder's signature is fully determined; the
+    field is then emitted in function form. None when the
+    signature is not (yet) complete - the field keeps the
+    holder-reference form."""
+    cb = plan.callback_fields.get(fname)
+    if cb is None:
+        return None
+    holder, method = cb
+    sig = holder.helper_sigs.get(method) or holder.method_sigs.get(method)
+    if sig is None:
+        return None
+    args, ret = sig
+    if not all(type_complete(a) for a in args) \
+            or not type_complete(ret):
+        return None
+    return (tuple(args), ret)
+
+
+def _attach_shape(node):
+    """(field, [param names in value order]) if the class method
+    node is a pure attach - its body, past an optional docstring,
+    is the single assignment s.<field> = <param> or
+    s.<field> = (<param>, ...) - else None."""
+    body = list(node.body)
+    if body and isinstance(body[0], ast.Expr) \
+            and isinstance(body[0].value, ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Assign) \
+            or len(body[0].targets) != 1 \
+            or not is_s_attr(body[0].targets[0]):
+        return None
+    params = [a.arg for a in node.args.args]
+    val = body[0].value
+    if isinstance(val, ast.Name) and val.id in params:
+        return (body[0].targets[0].attr, [val.id])
+    if isinstance(val, ast.Tuple) and val.elts and all(
+            isinstance(e, ast.Name) and e.id in params
+            for e in val.elts):
+        return (body[0].targets[0].attr, [e.id for e in val.elts])
+    return None
+
+
+def _setattr_decl_name(plan, stmt):
+    """If stmt is the setattr statement that declared one of the
+    plan's subcomponents, its attribute name; else None."""
+    if not isinstance(stmt, ast.Expr) \
+            or not isinstance(stmt.value, ast.Call):
+        return None
+    call = stmt.value
+    if len(call.args) != 3 or not isinstance(call.args[1], ast.Constant) \
+            or not isinstance(call.args[1].value, str):
+        return None
+    name = call.args[1].value
+    decl = plan.info.subcomponents.get(name)
+    if decl is not None and decl[2] is stmt:
+        return name
+    return None
+
+
+def _is_caller_call(node):
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+        and node.func.id == "CallerIfcCL"
 
 
 class ModelInfo:
@@ -619,12 +983,14 @@ class ModelInfo:
                     break
 
         self.fields = []        # (name, Assign stmt) in construct order
+        self.port_fields = {}   # name -> stmt (InPort/OutPort)
         self.field_nodes = {}
         self.blocks = {}        # name -> (kind, FunctionDef)
         self.closures = {}      # name -> FunctionDef
         self.interfaces = {}    # ifc -> (method_ref, rdy_ref, stmt)
         self.caller_ports = {}  # name -> stmt
         self.connections = {}   # caller -> (sub_attr, callee_name)
+        self.ifc_array_decls = {}  # name -> raw interface-array decl
         self.subcomponents = {}  # attr -> (cls_name, Call node, stmt)
         self.helper_aliases = {}  # attr -> closure name
         self.block_regs = set()  # attrs assigned a block closure
@@ -690,6 +1056,20 @@ class ModelInfo:
                         self._classify_assign(sub)
                     else:
                         self._classify_augassign(sub)
+                for sub in _nested_func_defs(stmt):
+                    decos = {d.id for d in sub.decorator_list
+                             if isinstance(d, ast.Name)}
+                    if "update_once" in decos:
+                        self.blocks[sub.name] = ("update_once", sub)
+                    elif "update_ff" in decos:
+                        self.blocks[sub.name] = ("update_ff", sub)
+                    else:
+                        self.closures[sub.name] = sub
+
+        # setattr declarations of children and ports:
+        # setattr(s, "name", ChildCL(...)) under any alias of s,
+        # at any construct nesting depth.
+        self._find_setattr_decls()
 
         # Parent-injected back-references (Sweep Grill 2 pattern A,
         # ruled (a) 2026-11-30): `object.__setattr__(child, "_x",
@@ -897,6 +1277,57 @@ class ModelInfo:
 
         Sub().visit(node)
 
+    def _classify_setattr(self, name, val, stmt):
+        """Register a setattr(s, name, val) declaration the way
+        _classify_assign registers the direct assignment form."""
+        if isinstance(val, ast.Call) \
+                and isinstance(val.func, ast.Name):
+            if val.func.id == "CalleeIfcCL":
+                kw = {k.arg: k.value for k in val.keywords}
+                self.interfaces[name] = (
+                    self._ref(kw.get("method")),
+                    self._ref(kw.get("rdy")), stmt)
+                return
+            if val.func.id == "CallerIfcCL":
+                self.caller_ports[name] = stmt
+                return
+            cls = self._callable_class(val.func)
+            if cls is not None and issubclass(cls, Component):
+                self.subcomponents[name] = (cls.__name__, val, stmt)
+
+    def _find_setattr_decls(self):
+        aliases = {"s"}
+
+        def rec(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name) \
+                    and isinstance(node.value, ast.Name) \
+                    and node.value.id == "s":
+                aliases.add(node.targets[0].id)
+            if isinstance(node, ast.Expr) \
+                    and isinstance(node.value, ast.Call):
+                call = node.value
+                is_setattr = (
+                    isinstance(call.func, ast.Name)
+                    and call.func.id == "setattr") or (
+                    isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "__setattr__")
+                if is_setattr and len(call.args) == 3 \
+                        and isinstance(call.args[0], ast.Name) \
+                        and call.args[0].id in aliases \
+                        and isinstance(call.args[1], ast.Constant) \
+                        and isinstance(call.args[1].value, str):
+                    self._classify_setattr(call.args[1].value,
+                                           call.args[2], node)
+            for ch in ast.iter_child_nodes(node):
+                rec(ch)
+
+        for stmt in self.construct_stmts:
+            rec(stmt)
+
     def _classify_assign(self, stmt):
         """Register one s.<attr> = ... construct assignment as an
         interface, caller port, subcomponent, block/helper alias, or
@@ -909,6 +1340,10 @@ class ModelInfo:
             return
         attr = stmt.targets[0].attr
         val = stmt.value
+        if isinstance(val, ast.Call) \
+                and isinstance(val.func, ast.Name) \
+                and val.func.id in ("InPort", "OutPort"):
+            self.port_fields[attr] = stmt
         if isinstance(val, ast.Call) \
                 and isinstance(val.func, ast.Name) \
                 and val.func.id == "CalleeIfcCL":
@@ -938,6 +1373,93 @@ class ModelInfo:
         elif attr not in self.field_nodes:
             self.fields.append((attr, stmt))
             self.field_nodes[attr] = stmt
+
+    def extract_ifc_arrays(self):
+        """Interface arrays (M3): an s.<F> assigned a list of
+        CallerIfcCL interfaces in construct and wired element-wise
+        with //= in construct is wiring, not state. Record the raw
+        declaration (count expression, guards, wiring chains); the
+        Plan resolves counts and targets against its bindings."""
+        if getattr(self, "_ifc_extracted", False):
+            return
+        self._ifc_extracted = True
+        decls, locals_, wiring = {}, {}, []
+
+        def rec(node, loop_var, loop_bound, guards):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, ast.For) \
+                    and isinstance(node.target, ast.Name):
+                bound = None
+                it = node.iter
+                if isinstance(it, ast.Call) \
+                        and isinstance(it.func, ast.Name) \
+                        and it.func.id == "range" and it.args:
+                    bound = it.args[0]
+                for ch in node.body:
+                    rec(ch, node.target.id, bound, guards)
+                for ch in node.orelse:
+                    rec(ch, loop_var, loop_bound, guards)
+                return
+            if isinstance(node, ast.If):
+                for ch in node.body:
+                    rec(ch, loop_var, loop_bound, guards + [node.test])
+                for ch in node.orelse:
+                    rec(ch, loop_var, loop_bound, guards)
+                return
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                t = node.targets[0]
+                if isinstance(t, ast.Name) \
+                        and isinstance(node.value, (ast.Tuple, ast.List)):
+                    chains = [_chain_of(e) for e in node.value.elts]
+                    if chains and all(c and c[0] == ("s",)
+                                      for c in chains):
+                        locals_[t.id] = [c[1] for c in chains]
+                if isinstance(t, ast.Attribute) \
+                        and isinstance(t.value, ast.Name) \
+                        and t.value.id == "s":
+                    v, cnt, ok = node.value, None, False
+                    if isinstance(v, ast.ListComp) \
+                            and len(v.generators) == 1 \
+                            and _is_caller_call(v.elt):
+                        it = v.generators[0].iter
+                        if isinstance(it, ast.Call) \
+                                and isinstance(it.func, ast.Name) \
+                                and it.func.id == "range" and it.args:
+                            cnt, ok = it.args[0], True
+                    elif isinstance(v, ast.List) and v.elts and all(
+                            _is_caller_call(e) for e in v.elts):
+                        cnt, ok = ("litcount", len(v.elts)), True
+                    if ok:
+                        decls[t.attr] = {"count": cnt, "guards": guards}
+            if isinstance(node, ast.AugAssign) \
+                    and isinstance(node.op, ast.FloorDiv) \
+                    and isinstance(node.target, ast.Subscript) \
+                    and is_s_attr(node.target.value):
+                sl = node.target.slice
+                spec = None
+                if isinstance(sl, ast.Constant) \
+                        and isinstance(sl.value, int):
+                    spec = ("lit", sl.value)
+                elif isinstance(sl, ast.Name) \
+                        and loop_var is not None and sl.id == loop_var:
+                    spec = ("loop", loop_bound)
+                ch = _chain_of(node.value)
+                if spec is not None and ch is not None:
+                    wiring.append((node.target.value.attr, spec, ch))
+            for ch in ast.iter_child_nodes(node):
+                rec(ch, loop_var, loop_bound, guards)
+
+        for stmt in self.construct_stmts:
+            rec(stmt, None, None, [])
+        for name, d in decls.items():
+            w = [(spec, ch) for (f2, spec, ch) in wiring if f2 == name]
+            if w:
+                d = dict(d)
+                d["wiring"] = w
+                d["locals"] = locals_
+                self.ifc_array_decls[name] = d
 
     def _classify_augassign(self, stmt):
         if isinstance(stmt.op, ast.FloorDiv) \
@@ -1060,12 +1582,32 @@ def annotation_type(text):
     simple = {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}
     if text in simple:
         return simple[text]
+    if text in ("List", "list"):
+        return ("list", UNKNOWN)
+    if text in ("Dict", "dict"):
+        return ("dict", UNKNOWN, UNKNOWN)
     if text.startswith("Optional[") and text.endswith("]"):
         inner = annotation_type(text[len("Optional["):-1])
         return ("optional", inner) if inner != UNKNOWN else UNKNOWN
     if text.startswith("List[") and text.endswith("]"):
         inner = annotation_type(text[len("List["):-1])
         return ("list", inner) if inner != UNKNOWN else UNKNOWN
+    if text.startswith("Tuple[") and text.endswith("]"):
+        inner = text[len("Tuple["):-1]
+        parts, depth, last = [], 0, 0
+        for i, ch in enumerate(inner):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(inner[last:i])
+                last = i + 1
+        parts.append(inner[last:])
+        ts = [annotation_type(p) for p in parts]
+        if ts and UNKNOWN not in ts:
+            return ("tuple", tuple(ts))
+        return UNKNOWN
     if text.startswith("Dict[") and text.endswith("]"):
         inner = text[len("Dict["):-1]
         depth, split = 0, None
@@ -1116,12 +1658,44 @@ class DataclassInfo:
                     else defaults.get(name)
                 dtext = None
                 if dnode is not None:
-                    try:
-                        dtext = repr(eval(
-                            compile(ast.Expression(dnode), "<dc>", "eval"),
-                            dict(self.module.__dict__)))
-                    except Exception:
-                        dtext = None
+                    if isinstance(dnode, ast.Call) \
+                            and isinstance(dnode.func, ast.Name) \
+                            and dnode.func.id == "field":
+                        # A field(...) declaration: the old code
+                        # stored repr(Field(...)) here, which the
+                        # mirror emitted verbatim as the __init__
+                        # default - Codon that cannot parse (the
+                        # standing PL2Cache/FreeList defect). Emit
+                        # the factory call (or the plain default)
+                        # instead, so the mirror's default is the
+                        # value Python would produce.
+                        kws = {k.arg: k.value for k in dnode.keywords}
+                        if "default_factory" in kws:
+                            fsrc = ast.unparse(kws["default_factory"])
+                            if fsrc == "list":
+                                dtext = "[]"
+                            elif fsrc == "dict":
+                                dtext = "{}"
+                            else:
+                                dtext = f"({fsrc})()"
+                        elif "default" in kws or dnode.args:
+                            vnode = kws.get("default", dnode.args[0]
+                                            if dnode.args else None)
+                            try:
+                                dtext = repr(eval(
+                                    compile(ast.Expression(vnode),
+                                            "<dc>", "eval"),
+                                    dict(self.module.__dict__)))
+                            except Exception:
+                                dtext = None
+                    else:
+                        try:
+                            dtext = repr(eval(
+                                compile(ast.Expression(dnode),
+                                        "<dc>", "eval"),
+                                dict(self.module.__dict__)))
+                        except Exception:
+                            dtext = None
                 self.fields.append((name, t, dtext))
             elif isinstance(stmt, ast.FunctionDef):
                 decos = {d.id if isinstance(d, ast.Name) else
@@ -1136,6 +1710,44 @@ class DataclassInfo:
     def model_line(self, node, end=False):
         rel = node.end_lineno if end else node.lineno
         return self.class_start + rel - 1
+
+    def source_text(self, line, end=None, node=None):
+        end = end or line
+        return "\n".join(self.file_lines[line - 1:end])
+
+    def file_of(self, node):
+        return self.file
+
+    def module_names(self):
+        return set(self.module.__dict__)
+
+    def module_lookup(self, name, default=None):
+        return self.module.__dict__.get(name, default)
+
+    def merged_namespace(self):
+        return dict(self.module.__dict__)
+
+
+class ModuleFuncInfo:
+    """Source adapter for one module that defines module-level
+    helper functions (cluster 4): the Diagnostics-facing surface
+    (file / lines / namespace) over the module's full source,
+    with an index of its top-level function definitions."""
+
+    def __init__(self, module):
+        self.module = module
+        self.file = inspect.getsourcefile(module)
+        with open(self.file) as f:
+            text = f.read()
+        self.file_lines = text.splitlines()
+        tree = ast.parse(text)
+        self.funcs = {}
+        for n in tree.body:
+            if isinstance(n, ast.FunctionDef):
+                self.funcs[n.name] = n
+
+    def model_line(self, node, end=False):
+        return node.end_lineno if end else node.lineno
 
     def source_text(self, line, end=None, node=None):
         end = end or line
@@ -1178,13 +1790,32 @@ class Plan:
         self.promoted = {}            # captured local name -> Type
         self.sub_plans = {}           # attr -> Plan
         self.helper_sigs = {}         # name -> ([arg Types], ret Type)
+        self.ifc_arrays = {}          # name -> resolved interface array
+        self.ifc_forms = {}           # name -> {"method"} / {"rdy"} used
         self.method_sigs = {}         # ifc -> ([arg Types], ret Type)
         self.rdy_sigs = {}            # ifc -> ([arg Types], ret Type)
         self.covered_fields = []
         self.backref_fields = {}      # name -> target Plan (pattern A)
+        self.aliases = {}             # name -> [hops from s] (cluster 6):
+                                      # construct re-exports of a
+                                      # subcomponent's (or own) port
         self.backref_wiring = []      # (chain, name, value_chain):
                                       # setattr declarations this
                                       # plan makes on its descendants
+        self.backref_tuples = {}      # name -> Type: attach fields
+                                      # holding a tuple of components
+        self.attach_wiring = []       # (owner_chain, method, field,
+                                      # [value chains]): attach calls
+                                      # this plan makes in construct
+        self.callback_fields = {}     # name -> (holder Plan, method):
+                                      # fields holding a callable that
+                                      # lives elsewhere in the tree
+        self.callback_wiring = []     # (child attr, field, owner
+                                      # chain): wirings this plan's
+                                      # _init_state must emit
+        self.callback_stmts = {}      # (sub attr, field) -> owner
+                                      # chain: direct construct
+                                      # assignments of callback fields
 
     def all_bodies(self):
         """(context, FunctionDef) for blocks, methods, helpers."""
@@ -1220,10 +1851,17 @@ class Translator:
         self.plans = {}               # key -> Plan
         self.dataclasses = {}         # name -> DataclassInfo
         self.dc_classes = {}          # name -> class obj
+        self.module_helpers = {}      # (module, fn) -> {node, info,
+                                      #  emit}  (cluster 4)
+        self.module_sigs = {}         # (module, fn) -> ([args], ret)
+        self._modfunc_infos = {}      # module name -> ModuleFuncInfo
         self._plain_class_verdicts = {}  # name -> bool (mirrorable)
+        self._caps_cache = {}         # dc name -> cap tree or None
+        self._caps_type_cache = {}    # type tuple -> cap tree or None
         self.inf = None               # Inference, set by the driver
         self.root_cls = root_cls
         self.root_params = root_params
+        self.root_plan = None         # set by build_root
 
     # -- registries -----------------------------------------------------
 
@@ -1285,10 +1923,340 @@ class Translator:
             for e in t[1]:
                 self._register_type_class(e)
 
+    # -- export-ABI list capacities (step A) ---------------------------
+    #
+    # A List[X] argument crosses the boundary as a fixed-capacity flat
+    # array plus a count. The capacity is PROVEN from elaboration: the
+    # length of the list in the dataclass's own default instance (the
+    # same grounding the field table's instance walk uses), checked
+    # uniformly for nested lists. A zero-length or missing default
+    # proves nothing, and a dataclass containing any unprovable list
+    # field is itself unprovable as an argument. Cap trees:
+    #   ("list", cap, elem_caps) / ("dc", {fname: caps}) /
+    #   ("tuple", [caps]) / ("opt", caps) / None (no list inside).
+
+    _UNPROVABLE = object()
+
+    def _caps_for_type(self, t):
+        """Cap tree for a boundary type, from default instances."""
+        if t in self._caps_type_cache:
+            return self._caps_type_cache[t]
+        caps = None
+        if t[0] == "dataclass":
+            caps = self._dc_list_caps(t[1])
+        elif t[0] == "optional":
+            sub = self._caps_for_type(t[1])
+            caps = ("opt", sub) if sub is not None else None
+        elif t[0] == "tuple":
+            subs = [self._caps_for_type(e) for e in t[1]]
+            if any(s is self._UNPROVABLE for s in subs):
+                caps = self._UNPROVABLE
+            elif any(s is not None for s in subs):
+                caps = ("tuple", subs)
+        elif t[0] == "list":
+            caps = self._UNPROVABLE  # bare list: no default instance
+        if caps is self._UNPROVABLE:
+            caps = None
+            self._caps_type_cache[t] = None
+            return None
+        self._caps_type_cache[t] = caps
+        return caps
+
+    def _dc_list_caps(self, dcname, _seen=frozenset()):
+        if dcname in self._caps_cache:
+            return self._caps_cache[dcname]
+        if dcname in _seen:
+            return None
+        info = self.dataclasses.get(dcname)
+        if info is None or info.cls is None:
+            self._caps_cache[dcname] = None
+            return None
+        try:
+            inst = info.cls()
+        except Exception:
+            self._caps_cache[dcname] = None
+            return None
+        out = {}
+        seen = _seen | {dcname}
+        for fname, ftype, _ in info.fields:
+            c = self._field_caps(ftype, getattr(inst, fname, None), seen)
+            if c is self._UNPROVABLE:
+                self._caps_cache[dcname] = None
+                return None
+            if c is not None:
+                out[fname] = c
+        caps = ("dc", out) if out else None
+        self._caps_cache[dcname] = caps
+        return caps
+
+    def _field_caps(self, t, val, seen):
+        """Cap tree for one field, given its default-instance value."""
+        if t[0] == "list":
+            return self._list_caps(t, val, seen)
+        if t[0] == "dataclass":
+            c = self._dc_list_caps(t[1], seen)
+            if c is None and self._dc_has_list(t[1], seen):
+                return self._UNPROVABLE
+            return c
+        if t[0] == "optional":
+            c = self._field_caps(t[1], val, seen)
+            if c is self._UNPROVABLE or c is None:
+                return c
+            return ("opt", c)
+        if t[0] == "tuple":
+            if not isinstance(val, tuple) or len(val) != len(t[1]):
+                return self._UNPROVABLE if self._type_has_list(t) else None
+            subs = [self._field_caps(e, v, seen)
+                    for e, v in zip(t[1], val)]
+            if any(s is self._UNPROVABLE for s in subs):
+                return self._UNPROVABLE
+            if any(s is not None for s in subs):
+                return ("tuple", subs)
+            return None
+        return None
+
+    def _list_caps(self, t, val, seen):
+        if not isinstance(val, list) or len(val) == 0:
+            return self._UNPROVABLE
+        et = t[1]
+        if et[0] == "list":
+            inner = set()
+            for v in val:
+                if not isinstance(v, list):
+                    return self._UNPROVABLE
+                inner.add(len(v))
+            if len(inner) != 1 or 0 in inner:
+                return self._UNPROVABLE
+            sub = self._list_caps(et, val[0], seen)
+            if sub is self._UNPROVABLE:
+                return self._UNPROVABLE
+            return ("list", len(val), sub)
+        if et[0] == "dataclass":
+            sub = self._dc_list_caps(et[1], seen)
+            if sub is None and self._dc_has_list(et[1], seen):
+                return self._UNPROVABLE
+            return ("list", len(val), sub)
+        if et[0] == "optional":
+            sub = self._field_caps(et[1], None, seen) \
+                if et[1][0] == "dataclass" else None
+            if sub is self._UNPROVABLE:
+                return self._UNPROVABLE
+            return ("list", len(val), ("opt", sub) if sub else None)
+        if et[0] == "tuple":
+            subs = []
+            for e in et[1]:
+                if self._type_has_list(e):
+                    return self._UNPROVABLE
+                subs.append(None)
+            return ("list", len(val), None)
+        return ("list", len(val), None)
+
+    def _type_has_list(self, t):
+        if t[0] == "list":
+            return True
+        if t[0] in ("optional",):
+            return self._type_has_list(t[1])
+        if t[0] == "tuple":
+            return any(self._type_has_list(e) for e in t[1])
+        if t[0] == "dataclass":
+            return self._dc_has_list(t[1], frozenset())
+        return False
+
+    def _dc_has_list(self, dcname, seen):
+        if dcname in seen:
+            return False
+        info = self.dataclasses.get(dcname)
+        if info is None:
+            return False
+        seen = seen | {dcname}
+        return any(self._type_has_list(ft) or
+                   (ft[0] == "dataclass" and self._dc_has_list(ft[1], seen))
+                   for _, ft, _ in info.fields)
+
     def scan_module_dataclasses(self, info):
         for obj in info.module.__dict__.values():
             if isinstance(obj, type) and dc_mod.is_dataclass(obj):
                 self.register_dataclass(obj)
+
+    # -- module-level helpers (cluster 4) ------------------------------
+
+    def modfunc_info(self, module):
+        name = module.__name__
+        if name not in self._modfunc_infos:
+            try:
+                self._modfunc_infos[name] = ModuleFuncInfo(module)
+            except Exception:
+                self._modfunc_infos[name] = None
+        return self._modfunc_infos[name]
+
+    def module_func_key(self, obj, home_module):
+        """Resolve a live namespace object to a module-helper key
+        (defining module, function name), or None. Only plain
+        functions defined in the home module's own source tree
+        qualify - the translator needs their source, in the
+        model's own package directory; library and foreign-tree
+        functions (the pyisa seam included) stay refused."""
+        if not inspect.isfunction(obj):
+            return None
+        defmod = sys.modules.get(obj.__module__ or "")
+        if defmod is None:
+            return None
+        info = self.modfunc_info(defmod)
+        if info is None:
+            return None
+        node = info.funcs.get(obj.__name__)
+        if node is None:
+            return None
+        try:
+            first = obj.__code__.co_firstlineno
+        except Exception:
+            return None
+        if not (node.lineno <= first <= (node.end_lineno or first)):
+            return None
+        try:
+            home_file = inspect.getsourcefile(home_module)
+        except Exception:
+            return None
+        top = os.path.dirname(os.path.abspath(home_file))
+        for _ in range(max(home_module.__name__.count(".") - 1, 0)):
+            top = os.path.dirname(top)
+        if os.path.commonpath([os.path.abspath(info.file), top]) \
+                != top:
+            return None
+        return (defmod.__name__, obj.__name__)
+
+    @staticmethod
+    def _helper_defaults_ok(info, node):
+        """A helper's defaults cross into the emitted signature:
+        only literals and scalar module constants are carried."""
+        for d in list(node.args.defaults) + \
+                [d for d in node.args.kw_defaults if d is not None]:
+            if isinstance(d, ast.Constant):
+                continue
+            if isinstance(d, ast.UnaryOp) \
+                    and isinstance(d.op, (ast.USub, ast.UAdd)) \
+                    and isinstance(d.operand, ast.Constant):
+                continue
+            if isinstance(d, ast.Name):
+                v = info.module_lookup(d.id)
+                if isinstance(v, (int, float, bool, str)):
+                    continue
+            return False
+        return True
+
+    def collect_module_helpers(self):
+        """Cluster-4 ruling (2026-12-01, (a) translator-side):
+        module-level pure functions reachable from interpretation
+        code are extracted as helpers (DESIGN.md Grill 8), under
+        the same dialect scan as every other helper. Reachability
+        starts from every plan body and dataclass method and
+        closes transitively over helper bodies; a called name
+        resolves through the namespace of the module the calling
+        body was written in, exactly as Python resolves it."""
+        work = []
+        for plan in self.plans.values():
+            for _, node in plan.all_bodies():
+                work.append((node, plan.info))
+        for dc in self.dataclasses.values():
+            for node in dc.methods.values():
+                work.append((node, dc))
+        seen = set()
+        while work:
+            node, home = work.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            for n in ast.walk(node):
+                if isinstance(n, ast.Call) \
+                        and isinstance(n.func, ast.Name):
+                    obj = home.module_lookup(n.func.id)
+                    key = self.module_func_key(obj, home.module)
+                    if key is None or key in self.module_helpers:
+                        continue
+                    dinfo = self.modfunc_info(sys.modules[key[0]])
+                    dnode = dinfo.funcs[key[1]]
+                    if not self._helper_defaults_ok(dinfo, dnode):
+                        continue
+                    # Dataclasses the helper's module names (its
+                    # own or imported there) join the mirror: a
+                    # helper may construct or consume types no
+                    # component module ever imports.
+                    self.scan_module_dataclasses(dinfo)
+                    self.module_helpers[key] = {
+                        "node": dnode, "info": dinfo}
+                    self.module_sigs[key] = (
+                        [UNKNOWN] * len(dnode.args.args), NONE_T)
+                    work.append((dnode, dinfo))
+        used = {}
+        for key in sorted(self.module_helpers):
+            base = "mh_" + re.sub(
+                r"\W", "_", key[0].rsplit(".", 1)[-1]) \
+                + "_" + key[1]
+            name, i = base, 2
+            while name in used:
+                name = f"{base}_{i}"
+                i += 1
+            used[name] = key
+            self.module_helpers[key]["emit"] = name
+
+    # -- alias resolution (cluster 6) ------------------------------------
+
+    def _expand_alias_chain(self, plan, chain):
+        """Expand a construct chain (attribute hops from s) to a
+        fully expanded alias chain when it bottoms out at an
+        interface or caller port of the reached component, else
+        None. Sub-plans resolved their own aliases during their
+        _build_plan, so a hop landing on a sub-alias splices that
+        sub's already-expanded chain."""
+        cur = plan
+        out = []
+        hops = list(chain)
+        i = 0
+        while i < len(hops):
+            hop = hops[i]
+            last = i == len(hops) - 1
+            if hop in cur.aliases:
+                if not last:
+                    return None
+                out.extend(cur.aliases[hop])
+                return out
+            if hop in cur.info.interfaces or hop in cur.info.caller_ports:
+                if not last:
+                    return None
+                out.append(hop)
+                return out
+            sub = cur.sub_plans.get(hop)
+            if sub is None:
+                return None
+            out.append(hop)
+            cur = sub
+            i += 1
+        return None
+
+    def _resolve_aliases(self, plan):
+        """A construct assignment s.<name> = s.<chain> whose chain
+        bottoms out at a port is wiring, not a data field: the
+        parent re-exports the subcomponent's interface under its
+        own name. Record it as an alias; the name leaves field
+        typing, init emission declares nothing for it, body uses
+        rewrite to the chain, and a root alias gains forwarding
+        exports."""
+        for name, stmt in plan.info.fields:
+            if name in plan.aliases or name in plan.dropped_fields:
+                continue
+            chain = []
+            n = stmt.value
+            while isinstance(n, ast.Attribute):
+                chain.append(n.attr)
+                n = n.value
+            if not chain or not (isinstance(n, ast.Name)
+                                 and n.id == "s"):
+                continue
+            chain.reverse()
+            full = self._expand_alias_chain(plan, chain)
+            if full is not None:
+                plan.aliases[name] = full
+                plan.field_types.pop(name, None)
 
     # -- plan construction ------------------------------------------------
 
@@ -1312,7 +2280,9 @@ class Translator:
                 bindings[name] = ("expr", name)
         plan = Plan(self, info, dut, bindings, {}, "")
         self.plans[plan.key] = plan
+        self.root_plan = plan
         self._build_plan(plan)
+        self.promote_cross_component()
         return plan
 
     _FAIL = object()
@@ -1333,6 +2303,14 @@ class Translator:
                 continue
             if inst is not None and hasattr(inst, name):
                 t = value_type(getattr(inst, name))
+                decl = None
+                if isinstance(val, ast.Call) \
+                        and isinstance(val.func, ast.Name) \
+                        and val.func.id in info.closures:
+                    decl = Inference._declared_ret(
+                        info.closures[val.func.id])
+                if decl is not None:
+                    t = decl
                 plan.field_types[name] = t
                 if t not in (UNKNOWN, NONE_T):
                     plan.locked.add(name)
@@ -1390,6 +2368,287 @@ class Translator:
             if child is not None and val is not None:
                 child.backref_fields[name] = val
                 plan.backref_wiring.append((chain, name, vchain))
+        self._register_attach_wiring(plan)
+        self._register_callbacks(plan)
+        # Port aliases (cluster 6): resolve last - the subtree and
+        # every sub-plan's own aliases exist by now.
+        self._resolve_aliases(plan)
+        self._resolve_ifc_arrays(plan)
+
+    def _register_attach_wiring(self, plan):
+        """Attach methods (M4): a construct call
+        s.<chain>.<attach>(<s-chains>) to a pure-attach class method
+        declares a back-reference field on the chain's plan, filled
+        by the caller at build time - the method-call form of
+        pattern A (BAC wires the FTQ into the BPU this way, O3Core
+        wires the forward-progress views)."""
+
+        def rec(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                 ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, ast.Expr) \
+                    and isinstance(node.value, ast.Call) \
+                    and isinstance(node.value.func, ast.Attribute):
+                call = node.value
+                ch = _s_chain(call.func)
+                if ch and len(ch) >= 2 and not call.keywords:
+                    owner = self._resolve_sub_chain(plan, ch[:-1])
+                    cand = owner.info.class_candidates.get(ch[-1]) \
+                        if owner is not None else None
+                    shape = _attach_shape(cand) if cand else None
+                    if shape is not None:
+                        field, names = shape
+                        params = [a.arg for a in cand.args.args[1:]]
+                        pos = {p: i for i, p in enumerate(params)}
+                        chains, ok = [], True
+                        for nm in names:
+                            if pos.get(nm) is None \
+                                    or pos[nm] >= len(call.args):
+                                ok = False
+                                break
+                            ach = _s_chain(call.args[pos[nm]])
+                            if ach is None:
+                                ok = False
+                                break
+                            chains.append(ach)
+                        targets = [self._chain_target_plan(plan, c)
+                                   for c in chains] if ok else []
+                        if ok and all(t is not None for t in targets):
+                            if len(targets) == 1:
+                                owner.backref_fields[field] = targets[0]
+                            else:
+                                owner.backref_tuples[field] = (
+                                    "optional", ("tuple", tuple(
+                                        ("component", t.key)
+                                        for t in targets)))
+                            owner.field_types.pop(field, None)
+                            plan.attach_wiring.append(
+                                (tuple(ch[:-1]), ch[-1], field, chains))
+            for sub in ast.iter_child_nodes(node):
+                rec(sub)
+
+        for stmt in plan.info.construct_stmts:
+            rec(stmt)
+
+    def _resolve_callback_source(self, plan, text):
+        """Resolve a callback source expression written in plan's
+        construct: a bare name (a construct-local closure of plan)
+        or an s-chain ending in a method/interface name, with an
+        optional trailing .method. Returns (holder plan, method,
+        owner chain from plan) or None."""
+        if text in plan.info.closures:
+            return (plan, text, ())
+        try:
+            node = ast.parse(text, mode="eval").body
+        except SyntaxError:
+            return None
+        ch = _s_chain(node)
+        if not ch:
+            return None
+        if ch[-1] == "method" and len(ch) >= 2:
+            ch = ch[:-1]
+            if len(ch) == 1:
+                if ch[0] in plan.info.interfaces:
+                    return (plan, ch[0], ())
+                if ch[0] in plan.info.caller_ports \
+                        and ch[0] in plan.info.connections:
+                    # A bound caller port handed down: the callable
+                    # is the connected callee's interface method
+                    # (IEW passes its lsq_execute_store_data.method
+                    # to ReadOperandMem; the holder is the LSQ).
+                    sub_attr, callee = plan.info.connections[ch[0]]
+                    holder = plan.sub_plans.get(sub_attr)
+                    if holder is not None \
+                            and callee in holder.info.interfaces:
+                        return (holder, callee, (sub_attr,))
+                return None
+            owner = self._resolve_sub_chain(plan, ch[:-1])
+            if owner is not None and ch[-1] in owner.info.interfaces:
+                return (owner, ch[-1], tuple(ch[:-1]))
+            return None
+        if len(ch) == 1:
+            if ch[0] in plan.info.interfaces:
+                return (plan, ch[0], ())
+            if ch[0] in plan.info.class_candidates:
+                plan.info.closures[ch[0]] = \
+                    plan.info.class_candidates[ch[0]]
+                return (plan, ch[0], ())
+            return None
+        owner = self._resolve_sub_chain(plan, ch[:-1])
+        if owner is None:
+            return None
+        if ch[-1] in owner.info.interfaces or ch[-1] in owner.info.closures:
+            return (owner, ch[-1], tuple(ch[:-1]))
+        if ch[-1] in owner.info.class_candidates:
+            owner.info.closures[ch[-1]] = \
+                owner.info.class_candidates[ch[-1]]
+            return (owner, ch[-1], tuple(ch[:-1]))
+        return None
+
+    def _register_callbacks(self, plan):
+        # Shape A: a cfg parameter stored into a field of the child,
+        # whose binding in this plan is a callback source.
+        for attr, sub in plan.sub_plans.items():
+            for fname, stmt in sub.info.fields:
+                if fname in sub.callback_fields:
+                    continue
+                if not isinstance(stmt, ast.Assign) \
+                        or not isinstance(stmt.value, ast.Name):
+                    continue
+                b = sub.bindings.get(stmt.value.id)
+                if b is None or b[0] != "expr":
+                    continue
+                res = self._resolve_callback_source(plan, b[1])
+                if res is None:
+                    continue
+                holder, method, ochain = res
+                sub.callback_fields[fname] = (holder, method)
+                sub.backref_fields[fname] = holder
+                sub.field_types.pop(fname, None)
+                plan.callback_wiring.append((attr, fname, ochain))
+        # Shape B: a direct construct assignment
+        # s.<sub>.<field> = <callback source chain>.
+        for stmt in plan.info.construct_stmts:
+            if not isinstance(stmt, ast.Assign) \
+                    or len(stmt.targets) != 1:
+                continue
+            tgt = stmt.targets[0]
+            if not isinstance(tgt, ast.Attribute) \
+                    or not isinstance(tgt.value, ast.Attribute) \
+                    or not isinstance(tgt.value.value, ast.Name) \
+                    or tgt.value.value.id != "s":
+                continue
+            sub = plan.sub_plans.get(tgt.value.attr)
+            if sub is None \
+                    or tgt.attr not in {f for f, _ in sub.info.fields} \
+                    or tgt.attr in sub.callback_fields:
+                continue
+            ch = _s_chain(stmt.value)
+            if not ch:
+                continue
+            text = "s." + ".".join(ch)
+            res = self._resolve_callback_source(plan, text)
+            if res is None:
+                continue
+            holder, method, ochain = res
+            sub.callback_fields[tgt.attr] = (holder, method)
+            sub.backref_fields[tgt.attr] = holder
+            sub.field_types.pop(tgt.attr, None)
+            plan.callback_stmts[(tgt.value.attr, tgt.attr)] = ochain
+
+    # -- interface arrays (M3) ------------------------------------------
+
+    def _binding_int(self, plan, expr):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int):
+            return expr.value
+        name = None
+        if isinstance(expr, ast.Name):
+            name = expr.id
+        elif isinstance(expr, ast.Attribute) \
+                and isinstance(expr.value, ast.Name) \
+                and expr.value.id == "s":
+            name = expr.attr
+        if name is not None:
+            b = plan.bindings.get(name)
+            if b is not None and isinstance(b[1], int):
+                return b[1]
+            v = plan.info.constants.get(name)
+            if isinstance(v, int):
+                return v
+        return None
+
+    def _guard_ok(self, plan, test):
+        if isinstance(test, ast.Constant):
+            return bool(test.value)
+        if isinstance(test, ast.Name) or (
+                isinstance(test, ast.Attribute)
+                and isinstance(test.value, ast.Name)
+                and test.value.id == "s"):
+            v = self._binding_int(plan, test)
+            if v is not None:
+                return bool(v)
+            name = test.id if isinstance(test, ast.Name) else test.attr
+            b = plan.bindings.get(name)
+            return bool(b[1]) if b is not None else False
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 \
+                and isinstance(test.ops[0], (ast.Eq, ast.NotEq)):
+            lv = self._binding_int(plan, test.left)
+            rv = self._binding_int(plan, test.comparators[0])
+            if lv is not None and rv is not None:
+                return (lv == rv) == isinstance(test.ops[0], ast.Eq)
+        return False
+
+    def _expand_ifc_chain(self, decl, base, segs, i):
+        out = []
+        if base[0] == "name":
+            elems = decl["locals"].get(base[1])
+            if elems is None or i >= len(elems):
+                return None
+            out.extend(elems[i])
+            if not segs or segs[0][0] != "sub":
+                return None
+            segs = segs[1:]
+        elif base[0] != "s":
+            return None
+        for sgi in segs:
+            if sgi[0] == "sub" and sgi[1][0] == "name":
+                out.append(("sub", ("lit", i)))
+            else:
+                out.append(sgi)
+        return out
+
+    def _resolve_ifc_arrays(self, plan):
+        info = plan.info
+        if not info.ifc_array_decls:
+            info.extract_ifc_arrays()
+        for name, decl in info.ifc_array_decls.items():
+            if name not in plan.field_types or name in plan.ifc_arrays:
+                continue
+            if not all(self._guard_ok(plan, g) for g in decl["guards"]):
+                continue
+            cnt = decl["count"]
+            count = cnt[1] if isinstance(cnt, tuple) \
+                else self._binding_int(plan, cnt)
+            if count is None or count <= 0 or count > 64:
+                continue
+            arms, ok = [None] * count, True
+            for spec, ch in decl["wiring"]:
+                base, segs = ch
+                if spec[0] == "lit":
+                    targets = [(spec[1], segs)]
+                else:
+                    if self._binding_int(plan, spec[1]) != count:
+                        ok = False
+                        break
+                    targets = [(i, segs) for i in range(count)]
+                for i, sg in targets:
+                    if i >= count:
+                        ok = False
+                        break
+                    chain = self._expand_ifc_chain(decl, base, sg, i)
+                    if chain is None:
+                        ok = False
+                        break
+                    if arms[i] is not None and arms[i] != chain:
+                        ok = False
+                        break
+                    arms[i] = chain
+                if not ok:
+                    break
+            if not ok or any(a is None for a in arms):
+                continue
+            norm = [tuple(("sub", ("var",)) if s == ("sub", ("lit", i))
+                          else s for s in arm)
+                    for i, arm in enumerate(arms)]
+            if all(n == norm[0] for n in norm):
+                plan.ifc_arrays[name] = {
+                    "kind": "pass", "template": list(norm[0]),
+                    "count": count}
+            else:
+                plan.ifc_arrays[name] = {
+                    "kind": "dispatch", "arms": arms, "count": count}
+            del plan.field_types[name]
 
     def _promote_class_methods(self, plan):
         """Cluster-1 ruling (2026-11-30): plain class methods - the
@@ -1436,6 +2695,69 @@ class Translator:
                         and promote(n.func.attr):
                     work.append(info.closures[n.func.attr])
 
+    def _resolve_sub_chain(self, plan, chain):
+        """Walk a chain of subcomponent attributes; None if any hop
+        is not a subcomponent of the plan reached so far."""
+        cur = plan
+        for el in chain:
+            cur = cur.sub_plans.get(el)
+            if cur is None:
+                return None
+        return cur
+
+    def _chain_target_plan(self, plan, chain):
+        """The plan an s-chain's value denotes: walk subcomponents,
+        with a final back-reference hop allowed."""
+        cur = plan
+        for i, el in enumerate(chain):
+            if el in cur.sub_plans:
+                cur = cur.sub_plans[el]
+                continue
+            if i == len(chain) - 1 and el in cur.backref_fields:
+                return cur.backref_fields[el]
+            return None
+        return cur
+
+    def promote_cross_component(self):
+        changed = True
+        while changed:
+            changed = False
+            for plan in list(self.plans.values()):
+                try:
+                    bodies = [node for _, node in plan.all_bodies()]
+                except KeyError:
+                    continue
+                for node in bodies:
+                    local_tgt = {}
+                    for n in ast.walk(node):
+                        if isinstance(n, ast.Assign) \
+                                and len(n.targets) == 1 \
+                                and isinstance(n.targets[0], ast.Name):
+                            ch = _s_chain(n.value)
+                            if ch:
+                                tgt = self._chain_target_plan(plan, ch)
+                                if tgt is not None:
+                                    local_tgt[n.targets[0].id] = tgt
+                    for n in ast.walk(node):
+                        if not isinstance(n, ast.Attribute):
+                            continue
+                        owner = None
+                        if isinstance(n.value, ast.Name) \
+                                and n.value.id in local_tgt:
+                            owner = local_tgt[n.value.id]
+                        else:
+                            ch = _s_chain(n)
+                            if ch and len(ch) >= 2:
+                                owner = self._resolve_sub_chain(
+                                    plan, ch[:-1])
+                        if owner is not None \
+                                and n.attr in owner.info.class_candidates \
+                                and n.attr not in owner.info.closures:
+                            owner.info.closures[n.attr] = \
+                                owner.info.class_candidates[n.attr]
+                            self._promote_class_methods(owner)
+                            changed = True
+
     def _bind_kwarg(self, parent_plan, node):
         """Classify one subcomponent instantiation kwarg value."""
         if isinstance(node, ast.Lambda):
@@ -1479,7 +2801,27 @@ class Translator:
                 t = unify(t, self._param_type(plan, name))
             plan.promoted[name] = t
 
+    def _callback_param_holder(self, plan, name):
+        for fname, (holder, _m) in plan.callback_fields.items():
+            stmt = dict(plan.info.fields).get(fname)
+            if isinstance(stmt, ast.Assign) \
+                    and isinstance(stmt.value, ast.Name) \
+                    and stmt.value.id == name:
+                return holder
+        return None
+
     def _param_type(self, plan, name):
+        holder = self._callback_param_holder(plan, name)
+        if holder is not None:
+            for fname in plan.callback_fields:
+                stmt = dict(plan.info.fields).get(fname)
+                if isinstance(stmt, ast.Assign) \
+                        and isinstance(stmt.value, ast.Name) \
+                        and stmt.value.id == name:
+                    sig = _callback_sig(plan, fname)
+                    if sig is not None:
+                        return ("optional", ("callable", sig))
+            return ("component", holder.key)
         b = plan.bindings.get(name)
         if b and b[0] in ("literal", "runtime"):
             return value_type(b[1])
@@ -1530,8 +2872,57 @@ class Inference:
         self.changed = False
         self.dc_sigs = {}   # dc name -> {method: ([args], ret)}
         self.dc_field_types = {}  # dc name -> {field: refined Type}
+        self._cur_home = None  # ModuleFuncInfo of the helper body
+                               # being processed, if any
+        self._cur_dc = None    # dataclass whose method body is
+                               # being processed, if any
 
     # -- signature bookkeeping -------------------------------------------
+
+    @staticmethod
+    def _declared_ret(node):
+        """The function's declared return type, when its annotation
+        parses to a complete type (M1: the model declares the type
+        at the producing site; the translator reads the declaration).
+        Incomplete or absent annotations leave inference in charge."""
+        if getattr(node, "returns", None) is None:
+            return None
+        t = annotation_type(ast.unparse(node.returns))
+        return t if type_complete(t) else None
+
+    def _callback_call_type(self, node, plan, locals_):
+        if plan is None or not is_s_attr(node.func):
+            return None
+        cb = plan.callback_fields.get(node.func.attr)
+        if cb is None:
+            return None
+        _holder, method = cb
+        synth = ast.Call(
+            func=ast.Attribute(value=node.func, attr=method),
+            args=node.args, keywords=node.keywords)
+        return self._call_type(synth, plan, locals_)
+
+    def _ifc_call_type(self, node, plan, locals_):
+        """Type an interface-array call by typing the call of its
+        wired target (arm 0 for a dispatch array: sibling instances
+        share the interface signature)."""
+        func = node.func
+        sub, rdy = None, False
+        if isinstance(func, ast.Subscript):
+            sub = func
+        elif isinstance(func, ast.Attribute) and func.attr == "rdy" \
+                and isinstance(func.value, ast.Subscript):
+            sub, rdy = func.value, True
+        if sub is None or not is_s_attr(sub.value) \
+                or sub.value.attr not in plan.ifc_arrays:
+            return None
+        if rdy:
+            return BOOL
+        arr = plan.ifc_arrays[sub.value.attr]
+        segs = arr["template"] if arr["kind"] == "pass" else arr["arms"][0]
+        target = ast.Call(func=_chain_ast(segs, sub.slice),
+                          args=node.args, keywords=node.keywords)
+        return self._call_type(target, plan, locals_)
 
     def _sig(self, table, key, node):
         if key not in table:
@@ -1540,6 +2931,12 @@ class Inference:
                 else len(node.args.args)
             table[key] = ([UNKNOWN] * nargs, NONE_T)
             self.changed = True
+        args, ret = table[key]
+        if ret == NONE_T and getattr(node, "returns", None) is not None:
+            t = annotation_type(ast.unparse(node.returns))
+            if t != UNKNOWN:
+                table[key] = (args, t)
+                self.changed = True
         return table[key]
 
     def _unify_into(self, cur, new):
@@ -1583,6 +2980,16 @@ class Inference:
         if isinstance(node, ast.Name):
             if node.id in locals_:
                 return locals_[node.id]
+            home = self._cur_home
+            if home is None and plan is not None:
+                home = plan.info
+            if home is None and self._cur_dc is not None:
+                home = self.tr.dataclasses.get(self._cur_dc)
+            if home is not None \
+                    and node.id in home.module_names():
+                obj = home.module_lookup(node.id)
+                if literal_const(obj):
+                    return value_type(obj)
             if plan is not None:
                 if node.id in plan.promoted:
                     return plan.promoted[node.id]
@@ -1656,13 +3063,86 @@ class Inference:
                 elem = unify(elem, self.expr_type(e, plan, locals_))
             return ("list", elem)
         if isinstance(node, ast.Dict):
+            # Strict: a key or value whose type never resolved
+            # makes the dict UNKNOWN. unify() drops UNKNOWN, so a
+            # heterogeneous dict would otherwise be mistyped by
+            # whichever value happened to resolve.
             kt, vt = UNKNOWN, UNKNOWN
             for k in node.keys:
                 if k is not None:
-                    kt = unify(kt, self.expr_type(k, plan, locals_))
+                    et = self.expr_type(k, plan, locals_)
+                    if et == UNKNOWN:
+                        return UNKNOWN
+                    kt = unify(kt, et)
             for v in node.values:
-                vt = unify(vt, self.expr_type(v, plan, locals_))
+                et = self.expr_type(v, plan, locals_)
+                if et == UNKNOWN:
+                    return UNKNOWN
+                vt = unify(vt, et)
+            if kt == UNKNOWN or vt == UNKNOWN:
+                return UNKNOWN
             return ("dict", kt, vt)
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp,
+                             ast.DictComp)):
+            env = self._comp_env(node, plan, locals_)
+            if isinstance(node, ast.DictComp):
+                return ("dict",
+                        self.expr_type(node.key, plan, env),
+                        self.expr_type(node.value, plan, env))
+            # A generator expression is typed by its materialization:
+            # the Rewriter emits every genexp as a list comprehension
+            # (every consumer in the dialect - sum, tuple, list,
+            # assignment - fully materializes it).
+            return ("list", self.expr_type(node.elt, plan, env))
+        return UNKNOWN
+
+    def _comp_env(self, node, plan, locals_):
+        """locals_ extended with a comprehension's loop variables,
+        chained: each generator's iter is typed in the env the
+        previous generators built."""
+        env = dict(locals_)
+        for gen in node.generators:
+            bind_type_env(gen.target,
+                          self._iter_elem_type(gen.iter, plan, env),
+                          env)
+        return env
+
+    def _iter_elem_type(self, node, plan, env):
+        """Element type of an iterable expression: range yields
+        ints, enumerate yields (int, elem), zip yields a tuple of
+        the sources' elements; otherwise from the iterable's own
+        type."""
+        if isinstance(node, ast.Call) \
+                and isinstance(node.func, ast.Name):
+            fn = node.func.id
+            if fn == "range":
+                return INT
+            if fn == "enumerate" and node.args:
+                return ("tuple", (INT, self._iter_elem_type(
+                    node.args[0], plan, env)))
+            if fn == "zip" and node.args:
+                return ("tuple", tuple(
+                    self._iter_elem_type(a, plan, env)
+                    for a in node.args))
+            if fn == "reversed" and node.args:
+                return self._iter_elem_type(node.args[0], plan, env)
+        return self._elem_of_type(self.expr_type(node, plan, env))
+
+    @staticmethod
+    def _elem_of_type(t):
+        if t[0] == "list":
+            return t[1]
+        if t[0] == "dict":
+            return t[1]
+        if t[0] == "tuple":
+            u = UNKNOWN
+            for e in t[1]:
+                u = unify(u, e)
+            return u
+        if t[0] == "str":
+            return STR
+        if t[0] == "optional":
+            return Inference._elem_of_type(t[1])
         return UNKNOWN
 
     def _attr_type(self, node, plan, locals_):
@@ -1676,6 +3156,8 @@ class Inference:
                 return ("component", plan.sub_plans[a].key)
             if a in plan.backref_fields:
                 return ("component", plan.backref_fields[a].key)
+            if a in plan.backref_tuples:
+                return plan.backref_tuples[a]
             return UNKNOWN
         if plan is not None and isinstance(node.value, ast.Attribute) \
                 and is_s_attr(node.value):
@@ -1688,6 +3170,8 @@ class Inference:
                 if node.attr in sub.backref_fields:
                     return ("component",
                             sub.backref_fields[node.attr].key)
+                if node.attr in sub.backref_tuples:
+                    return sub.backref_tuples[node.attr]
                 return UNKNOWN
         bt = self.expr_type(node.value, plan, locals_)
         if bt[0] == "dataclass":
@@ -1707,6 +3191,8 @@ class Inference:
                 if node.attr in sub.backref_fields:
                     return ("component",
                             sub.backref_fields[node.attr].key)
+                if node.attr in sub.backref_tuples:
+                    return sub.backref_tuples[node.attr]
             return UNKNOWN
         if bt[0] == "optional":
             inner = bt[1]
@@ -1721,6 +3207,14 @@ class Inference:
 
     def _call_type(self, node, plan, locals_):
         func = node.func
+        if plan is not None and plan.ifc_arrays:
+            t = self._ifc_call_type(node, plan, locals_)
+            if t is not None:
+                return t
+        if plan is not None and plan.callback_fields:
+            t = self._callback_call_type(node, plan, locals_)
+            if t is not None:
+                return t
         args = list(node.args) + [k.value for k in node.keywords]
         if isinstance(func, ast.Name):
             fn = func.id
@@ -1732,6 +3226,14 @@ class Inference:
                 return STR
             if fn == "len":
                 return INT
+            if fn == "sum":
+                return INT
+            if fn in ("tuple", "list") and len(node.args) == 1 \
+                    and isinstance(node.args[0],
+                                   (ast.ListComp, ast.GeneratorExp)):
+                # The Rewriter drops the wrapper and materializes
+                # the comprehension as a list; type it as such.
+                return self.expr_type(node.args[0], plan, locals_)
             if fn in ("getattr", "hasattr") and len(node.args) >= 2:
                 v = self.resolve_introspection(node, plan, locals_)
                 if v is not None:
@@ -1763,10 +3265,45 @@ class Inference:
             if plan is not None and fn in plan.gentime:
                 return ("dataclass", plan.entry_type) \
                     if plan.entry_type else UNKNOWN
+            key = self._module_helper_key(fn, plan)
+            if key is not None:
+                rec = self.tr.module_helpers[key]
+                arg_nodes = list(node.args)
+                names = [a.arg for a in rec["node"].args.args] + \
+                    [a.arg for a in rec["node"].args.kwonlyargs]
+                for kw in node.keywords:
+                    if kw.arg in names:
+                        idx = names.index(kw.arg)
+                        while len(arg_nodes) <= idx:
+                            arg_nodes.append(None)
+                        arg_nodes[idx] = kw.value
+                self._record_args(self.tr.module_sigs, key,
+                                  rec["node"], plan, locals_,
+                                  arg_nodes, None)
+                ret = self.tr.module_sigs[key][1]
+                # A not-yet-typed callee reports UNKNOWN, never
+                # NONE_T: NONE_T unifies into Optional[...] and
+                # the poison would stick to the caller's argument
+                # types for the whole fixpoint.
+                return UNKNOWN if ret == NONE_T else ret
             return UNKNOWN
         if isinstance(func, ast.Attribute):
             if plan is not None and is_s_attr(func):
                 a = func.attr
+                if a in plan.aliases:
+                    resolved = self._resolve_chain_ifc(
+                        plan, plan.aliases[a])
+                    if resolved is not None:
+                        tplan, ifc = resolved
+                        mref = tplan.info.interfaces[ifc][0]
+                        if mref and mref[0] == "fn" \
+                                and mref[1] in tplan.info.closures:
+                            self._record_args(
+                                tplan.method_sigs, ifc,
+                                tplan.info.closures[mref[1]], plan,
+                                locals_, list(node.args), _kw(node))
+                            return tplan.method_sigs[ifc][1]
+                    return UNKNOWN
                 if a in plan.info.connections:
                     sub_attr, callee = plan.info.connections[a]
                     sub = plan.sub_plans.get(sub_attr)
@@ -1825,6 +3362,12 @@ class Inference:
                             list(node.args), _kw(node))
                         return sub.method_sigs[func.attr][1]
                     return UNKNOWN
+                if sub is not None and func.attr in sub.info.closures:
+                    self._record_args(
+                        sub.helper_sigs, func.attr,
+                        sub.info.closures[func.attr], plan, locals_,
+                        list(node.args), _kw(node))
+                    return sub.helper_sigs[func.attr][1]
                 return UNKNOWN
             bt = self.expr_type(func.value, plan, locals_)
             if bt[0] == "optional":
@@ -1837,6 +3380,30 @@ class Inference:
                                       dc.methods[func.attr], plan,
                                       locals_, list(node.args), _kw(node))
                     return table[func.attr][1]
+                return UNKNOWN
+            if bt[0] == "component":
+                # A method call on a component-typed expression
+                # (a subcomponent reached through a component-list
+                # field element, e.g. an interface array's wired
+                # target s.mid.banks[i].ping(...)): record against
+                # the target plan's interface signature, exactly as
+                # the s.<sub>.<method> branch does.
+                sub = self.tr.plans.get(bt[1])
+                if sub is not None and func.attr in sub.info.interfaces:
+                    mref = sub.info.interfaces[func.attr][0]
+                    if mref and mref[0] == "fn" \
+                            and mref[1] in sub.info.closures:
+                        self._record_args(
+                            sub.method_sigs, func.attr,
+                            sub.info.closures[mref[1]], plan, locals_,
+                            list(node.args), _kw(node))
+                        return sub.method_sigs[func.attr][1]
+                if sub is not None and func.attr in sub.info.closures:
+                    self._record_args(
+                        sub.helper_sigs, func.attr,
+                        sub.info.closures[func.attr], plan, locals_,
+                        list(node.args), _kw(node))
+                    return sub.helper_sigs[func.attr][1]
                 return UNKNOWN
             if bt[0] == "list":
                 if func.attr == "pop":
@@ -1854,6 +3421,24 @@ class Inference:
                 return NONE_T
             return UNKNOWN
         return UNKNOWN
+
+    def _module_helper_key(self, fn, plan):
+        """The registered module-helper key a bare-name call in the
+        body currently being processed resolves to, if any. The
+        resolution home is the module the body was written in: the
+        helper's own defining module inside a helper body, the
+        component's module inside a plan body, the dataclass's
+        module inside a dataclass method."""
+        home = self._cur_home
+        if home is None and plan is not None:
+            home = plan.info
+        if home is None and self._cur_dc is not None:
+            home = self.tr.dataclasses.get(self._cur_dc)
+        if home is None:
+            return None
+        obj = home.module_lookup(fn)
+        key = self.tr.module_func_key(obj, home.module)
+        return key if key in self.tr.module_helpers else None
 
     # -- literal-name introspection resolution -------------------------
     #
@@ -1921,6 +3506,27 @@ class Inference:
             return ("default", dt, None)
         return None
 
+    def _resolve_chain_ifc(self, plan, hops):
+        """Walk attribute hops from a plan, splicing alias chains,
+        to the (plan, interface) a chain bottoms out at; None when
+        the chain does not end at an interface."""
+        cur = plan
+        hops = list(hops)
+        i = 0
+        while i < len(hops):
+            hop = hops[i]
+            if hop in cur.aliases:
+                hops = hops[:i] + cur.aliases[hop] + hops[i + 1:]
+                continue
+            if hop in cur.info.interfaces:
+                return (cur, hop) if i == len(hops) - 1 else None
+            sub = cur.sub_plans.get(hop)
+            if sub is None:
+                return None
+            cur = sub
+            i += 1
+        return None
+
     def _component_target(self, target, plan):
         """(attr_types, hit_interface) if target is s or an
         s.<sub...> chain, else None. attr_types maps attribute
@@ -1935,7 +3541,12 @@ class Inference:
             return None
         chain.reverse()
         cur = plan
-        for attr in chain:
+        i = 0
+        while i < len(chain):
+            attr = chain[i]
+            if attr in cur.aliases:
+                chain = chain[:i] + cur.aliases[attr] + chain[i + 1:]
+                continue
             if attr in cur.info.caller_ports or attr in cur.info.interfaces:
                 return ({}, True)
             sub = cur.sub_plans.get(attr)
@@ -1943,10 +3554,13 @@ class Inference:
                 # A field of dataclass type etc.: not a component.
                 return None
             cur = sub
+            i += 1
         info = cur.info
         attrs = dict(cur.field_types)
         for a, tgt in cur.backref_fields.items():
             attrs[a] = ("component", tgt.key)
+        for a, t in cur.backref_tuples.items():
+            attrs[a] = t
         for a in info.interfaces:
             attrs.setdefault(a, UNKNOWN)
         for a in info.subcomponents:
@@ -1964,6 +3578,8 @@ class Inference:
     def process_body(self, plan, node, sig_table, sig_key, dc_name=None):
         # Component closures capture `s`; only dataclass methods take
         # an explicit self. Arg offset follows that.
+        prev_dc = self._cur_dc
+        self._cur_dc = dc_name
         offset = 1 if dc_name is not None else 0
         sig = self._sig(sig_table, sig_key, node)
         locals_ = {}
@@ -1984,12 +3600,18 @@ class Inference:
             ret = t if ret == NONE_T else unify(ret, t)
         if sig_key is not None:
             args, old_ret = sig_table[sig_key]
-            if ret != NONE_T and old_ret == NONE_T:
+            decl = self._declared_ret(node)
+            if decl is not None:
+                if old_ret != decl:
+                    sig_table[sig_key] = (args, decl)
+                    self.changed = True
+            elif ret != NONE_T and old_ret == NONE_T:
                 sig_table[sig_key] = (args, ret)
                 self.changed = True
             elif ret != NONE_T:
                 sig_table[sig_key] = (args,
                                       self._unify_into(old_ret, ret))
+        self._cur_dc = prev_dc
 
     def _process_stmt(self, stmt, plan, locals_, returns, dc_name,
                       prov):
@@ -2010,7 +3632,66 @@ class Inference:
                 self._bind_target(n.target, t, plan, locals_, dc_name,
                                   n.value, prov)
             elif isinstance(n, ast.Call):
+                self._harvest_container_call(n, plan, locals_,
+                                             dc_name)
                 self.expr_type(n, plan, locals_)
+
+    def _harvest_container_call(self, n, plan, locals_, dc_name):
+        """A list field's element type often appears ONLY at
+        append / extend / insert sites (staging queues initialized
+        [] in construct and filled in bodies). Harvest those into
+        the field's element type; without this the field typer
+        sees only the empty initializer."""
+        f = n.func
+        if not isinstance(f, ast.Attribute) or f.attr not in (
+                "append", "extend", "insert"):
+            return
+        if f.attr == "append" and len(n.args) == 1:
+            et = self.expr_type(n.args[0], plan, locals_)
+        elif f.attr == "insert" and len(n.args) == 2:
+            et = self.expr_type(n.args[1], plan, locals_)
+        elif f.attr == "extend" and len(n.args) == 1:
+            et = self._elem_of_type(
+                self.expr_type(n.args[0], plan, locals_))
+        else:
+            return
+        if not type_complete(et):
+            return
+        base = f.value
+        # Appends to an ELEMENT of a list field (per-thread /
+        # per-slot buffers: s.f[i].append(x)) type the field's
+        # element as a list of et; deeper nesting wraps further.
+        depth = 0
+        inner = base
+        while isinstance(inner, ast.Subscript):
+            depth += 1
+            inner = inner.value
+        if depth and plan is not None and is_s_attr(inner):
+            wrapped = et
+            for _ in range(depth):
+                wrapped = ("list", wrapped)
+            self._field_write(plan, inner.attr, wrapped, elem=True)
+            return
+        if plan is not None and is_s_attr(base):
+            self._field_write(plan, base.attr, et, elem=True)
+        elif isinstance(base, ast.Name):
+            cur = locals_.get(base.id, UNKNOWN)
+            if cur[0] == "list":
+                new = unify(cur[1], et)
+                if new != UNKNOWN and new != cur[1]:
+                    locals_[base.id] = ("list", new)
+                    self.changed = True
+            if plan is not None and base.id in plan.promoted:
+                pt = plan.promoted[base.id]
+                if pt[0] == "list":
+                    new = unify(pt[1], et)
+                    if new != UNKNOWN and new != pt[1]:
+                        plan.promoted[base.id] = ("list", new)
+                        self.changed = True
+        elif isinstance(base, ast.Attribute) \
+                and isinstance(base.value, ast.Name) \
+                and base.value.id == "self" and dc_name is not None:
+            self._refine_dc_field(dc_name, base.attr, ("list", et))
 
     def _bind_target(self, tgt, t, plan, locals_, dc_name, value_node,
                      prov, augment=False):
@@ -2145,6 +3826,11 @@ class Inference:
                             plan.rdy_sigs, ifc)
                 for name, (kind, node) in plan.info.blocks.items():
                     self.process_body(plan, node, {}, None)
+            for key, rec in self.tr.module_helpers.items():
+                self._cur_home = rec["info"]
+                self.process_body(None, rec["node"],
+                                  self.tr.module_sigs, key)
+            self._cur_home = None
             for dcname, dc in self.tr.dataclasses.items():
                 for mname, node in dc.methods.items():
                     self.process_body(None, node,
@@ -2416,6 +4102,9 @@ class Scanner:
                 add(None, node,
                     self.inf.dc_sigs.get(dcname, {}).get(
                         mname, ([], NONE_T))[0], dcname)
+        for key, rec in self.tr.module_helpers.items():
+            add(None, rec["node"],
+                self.tr.module_sigs.get(key, ([], NONE_T))[0], None)
         for seedings in grouped.values():
             per = [self._resolved_in_body(*s) for s in seedings]
             if per:
@@ -2533,11 +4222,20 @@ class Scanner:
         for plan in self.tr.plans.values():
             self._check_interfaces(plan)
             self._check_fields(plan)
+            self._check_ifc_uses(plan)
             for ctx, node in plan.all_bodies():
                 self.scan_body(plan, node, ctx)
+        rp = getattr(self.tr, "root_plan", None)
+        if rp is not None:
+            self._check_export_types(rp)
+            self._check_callable_params(rp)
         for dcname, dc in self.tr.dataclasses.items():
             for mname, node in dc.methods.items():
                 self.scan_dc_body(dc, node, f"method {dcname}.{mname}")
+        for key, rec in self.tr.module_helpers.items():
+            self.scan_module_body(
+                rec["info"], rec["node"],
+                f"module helper {key[0]}.{key[1]}")
 
     def _check_interfaces(self, plan):
         info = plan.info
@@ -2567,6 +4265,16 @@ class Scanner:
             ctx = f"construct, field {name}"
             if name in plan.dropped_fields:
                 continue
+            if name in plan.aliases:
+                continue
+            if name in plan.ifc_arrays:
+                continue
+            if name in plan.backref_fields:
+                continue
+            if name in plan.backref_tuples:
+                continue
+            if name in plan.callback_fields:
+                continue
             t = plan.field_types.get(name, UNKNOWN)
             if t == UNKNOWN or t == NONE_T:
                 self.diags.add(
@@ -2574,12 +4282,6 @@ class Scanner:
                     f"cannot determine the type of field {name} from "
                     f"its initializer or from assignments in the "
                     f"model's bodies")
-            elif t[0] == "bits":
-                self.diags.add(
-                    NOT_IMPLEMENTED, info, stmt, ctx,
-                    f"Bits{t[1]} field: per DESIGN.md Grill 3 it maps "
-                    f"to Codon UInt[{t[1]}] - not yet implemented in "
-                    f"this build of the generator")
             elif t[0] == "list" and t[1] in (UNKNOWN, NONE_T):
                 self.diags.add(
                     ERROR, info, stmt, ctx,
@@ -2590,8 +4292,179 @@ class Scanner:
                     ERROR, info, stmt, ctx,
                     f"cannot determine the payload type of Optional "
                     f"field {name}")
+            elif not type_complete(t):
+                self.diags.add(
+                    ERROR, info, stmt, ctx,
+                    f"cannot determine the complete type of field "
+                    f"{name}: {type_name(t)} has an unknown part, "
+                    f"which emission would silently default to int")
+
+    def _check_ifc_uses(self, plan):
+        """Interface arrays are wiring: bodies may reach an element
+        only by calling it or reading its .rdy(). Any other use is
+        outside the dialect. Records the used forms for emission."""
+        info = plan.info
+        if not plan.ifc_arrays:
+            return
+        for ctx, node in plan.all_bodies():
+            allowed = set()
+            for n in ast.walk(node):
+                if not isinstance(n, ast.Call):
+                    continue
+                f = n.func
+                if isinstance(f, ast.Subscript) and is_s_attr(f.value) \
+                        and f.value.attr in plan.ifc_arrays:
+                    allowed.add(id(f))
+                    allowed.add(id(f.value))
+                    plan.ifc_forms.setdefault(f.value.attr, set()).add(
+                        "method")
+                elif isinstance(f, ast.Attribute) and f.attr == "rdy" \
+                        and isinstance(f.value, ast.Subscript) \
+                        and is_s_attr(f.value.value) \
+                        and f.value.value.attr in plan.ifc_arrays:
+                    allowed.add(id(f.value))
+                    allowed.add(id(f.value.value))
+                    plan.ifc_forms.setdefault(
+                        f.value.value.attr, set()).add("rdy")
+            for n in ast.walk(node):
+                if is_s_attr(n) and n.attr in plan.ifc_arrays \
+                        and id(n) not in allowed:
+                    self.diags.add(
+                        OUT_OF_DIALECT, info, n, ctx,
+                        f"interface array {n.attr} is used as data; "
+                        f"the dialect reaches it only through an "
+                        f"indexed call or .rdy()")
+
+    def _check_export_types(self, plan):
+        """Exports are emitted only for the root's interfaces, in
+        an int-only ABI (Emitter._flatten_arg / _return_exports).
+        A signature type outside that grammar - a dict, a list
+        whose capacity elaboration cannot prove, or
+        anything with an unknown part, e.g. a payload whose type
+        only a caller's factory knows - would be emitted as a bare
+        int while the body keeps the real type, producing Codon
+        that cannot build, with the cause invisible. Refuse here,
+        at generation time, naming the type and the remedy."""
+        info = plan.info
+        dcs = self.tr.dataclasses
+        remedy = ("give the value a concrete, fully determined "
+                  "type at the instantiation site, or instantiate "
+                  "this component under a parent instead of "
+                  "exporting it standalone")
+        for ifc, (mref, rref, _) in info.interfaces.items():
+            for kind, sigs, ref in (("method", plan.method_sigs, mref),
+                                    ("rdy", plan.rdy_sigs, rref)):
+                if ref is None:
+                    continue
+                sig = sigs.get(ifc)
+                if sig is None:
+                    continue
+                arg_ts, ret_t = sig
+                node = info.closures.get(ref[1]) \
+                    if ref[0] == "fn" else None
+                argnames = [a.arg for a in node.args.args] \
+                    if node is not None else []
+                for i, t in enumerate(arg_ts):
+                    if not exportable_arg(
+                            t, dcs, self.tr._caps_for_type(t)):
+                        an = argnames[i] if i < len(argnames) \
+                            else f"arg{i}"
+                        self.diags.add(
+                            ERROR, info, node, f"interface {ifc}",
+                            f"{kind} argument {an!r} has type "
+                            f"{type_name(t)}, which the export ABI "
+                            f"cannot represent - it would be emitted "
+                            f"as int while the body uses the real "
+                            f"type; {remedy}")
+                if kind == "method" \
+                        and not exportable_ret(ret_t, dcs):
+                    self.diags.add(
+                        ERROR, info, node, f"interface {ifc}",
+                        f"method return has type {type_name(ret_t)}, "
+                        f"which the export ABI cannot represent - "
+                        f"it would be emitted as int while the body "
+                        f"uses the real type; {remedy}")
+
+    def _check_callable_params(self, plan):
+        """E' (ruled 2026-12-01): a root construct parameter bound
+        at runtime - eng_configure carries only scalars - that
+        translated code CALLS (typically an entry factory wrapped
+        in a construct-local closure, e.g. StorageManagerCL's
+        _make_fresh_entry calling cfg_entry_factory) yields an
+        engine that cannot build standalone: the parameter
+        arrives as an int and the call fails in Codon. Warn, do
+        not refuse: the generated artifact remains usable -
+        a parent instantiation resolves the callable in the
+        parent's tree (the gentime mechanism), and extractors
+        consume the generated source. Name it in the report
+        instead of letting it surface at build time."""
+        info = plan.info
+        targets = {name for name, b in plan.bindings.items()
+                   if b[0] == "runtime"
+                   and name not in info.closures}
+        if not targets:
+            return
+        called = {}
+        for ctx, node in plan.all_bodies():
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) \
+                        and isinstance(sub.func, ast.Name) \
+                        and sub.func.id in targets \
+                        and sub.func.id not in called:
+                    called[sub.func.id] = (ctx, sub)
+        for name, (ctx, node) in called.items():
+            self.diags.add_warning(
+                info, node, ctx,
+                f"construct parameter {name!r} is called from "
+                f"translated code but is bound at runtime: "
+                f"eng_configure carries only scalars, so the "
+                f"generated engine will not build standalone "
+                f"(the parameter arrives as an int and the call "
+                f"fails). Instantiate this component under a "
+                f"parent - where the callable is visible in the "
+                f"parent's tree - to build it, or remove the "
+                f"call from the translated bodies")
 
     # -- per-body scan -----------------------------------------------------
+
+    def _check_try(self, info, node, ctx):
+        """Cluster (7) ruling 2026-12-01: a Try is in the dialect
+        when it has no orelse and every handler names Codon
+        builtin exception types - a single name, or a tuple of
+        names (the Rewriter desugars tuples; Codon rejects them).
+        Bare except and handlers naming non-builtin classes stay
+        refused: a pyisa fault class (IllegalInstFault) has no
+        Codon form, and its site is deferred with the seam."""
+        if node.orelse:
+            self.diags.add(
+                OUT_OF_DIALECT, info, node, ctx,
+                "Try in interpretation code is outside the "
+                "dialect: try/else has no Codon-verified form")
+            return
+        for h in node.handlers:
+            t = h.type
+            names = []
+            if t is None:
+                names = None
+            elif isinstance(t, ast.Name):
+                names = [t.id]
+            elif isinstance(t, ast.Tuple):
+                names = [e.id if isinstance(e, ast.Name) else None
+                         for e in t.elts]
+            if names is None or any(nm is None for nm in names):
+                self.diags.add(
+                    OUT_OF_DIALECT, info, node, ctx,
+                    "Try in interpretation code is outside the "
+                    "dialect: bare except / non-name handler type")
+                return
+            for nm in names:
+                if nm not in EXCEPTION_NAMES:
+                    self.diags.add(
+                        OUT_OF_DIALECT, info, node, ctx,
+                        f"Try in interpretation code is outside "
+                        f"the dialect: handler names {nm!r}, which "
+                        f"is not a Codon builtin exception type")
+                    return
 
     def _known_s_attrs(self, plan):
         info = plan.info
@@ -2601,6 +4474,8 @@ class Scanner:
                 | set(info.helper_aliases) | set(info.block_regs)
                 | set(info.closures) | set(info.blocks)
                 | set(plan.backref_fields)
+                | set(plan.backref_tuples)
+                | set(plan.aliases)
                 | {"reset"})
 
     def scan_body(self, plan, root, ctx):
@@ -2643,12 +4518,19 @@ class Scanner:
                 elif fn in module_names:
                     obj = info.module_lookup(fn)
                     if not isinstance(obj, type):
-                        self.diags.add(
-                            NOT_IMPLEMENTED, info, n, ctx,
-                            f"call to module-level function {fn}(): "
-                            f"module-level helper extraction "
-                            f"(DESIGN.md Grill 8) is not yet "
-                            f"implemented in this build")
+                        key = self.tr.module_func_key(
+                            obj, info.module)
+                        if key is None \
+                                or key not in self.tr.module_helpers:
+                            self.diags.add(
+                                NOT_IMPLEMENTED, info, n, ctx,
+                                f"call to module-level function "
+                                f"{fn}(): module-level helper "
+                                f"extraction (DESIGN.md Grill 8) "
+                                f"does not reach it - not a plain "
+                                f"function in the model's own "
+                                f"source tree, or its defaults are "
+                                f"not carryable")
                 elif fn not in body_locals:
                     self.diags.add(
                         ERROR, info, n, ctx,
@@ -2684,15 +4566,16 @@ class Scanner:
                     "lambda in a block/method body: the dialect "
                     "excludes anonymous functions in interpretation "
                     "code")
-            elif isinstance(n, (ast.Try, ast.Global, ast.Nonlocal,
+            elif isinstance(n, ast.Try):
+                self._check_try(info, n, ctx)
+            elif isinstance(n, (ast.Global, ast.Nonlocal,
                                 ast.Yield, ast.YieldFrom, ast.Await,
                                 ast.Import, ast.ImportFrom)):
                 self.diags.add(
                     OUT_OF_DIALECT, info, n, ctx,
                     f"{type(n).__name__} in interpretation code is "
                     f"outside the dialect")
-            elif isinstance(n, (ast.Set, ast.SetComp, ast.ListComp,
-                                ast.GeneratorExp, ast.DictComp)):
+            elif isinstance(n, (ast.Set, ast.SetComp)):
                 self.diags.add(
                     NOT_IMPLEMENTED, info, n, ctx,
                     f"{type(n).__name__}: not yet implemented in "
@@ -2707,10 +4590,14 @@ class Scanner:
             sub = plan.sub_plans[a]
             sub_known = ({f for f, _ in sub.info.fields}
                          | set(sub.info.interfaces)
+                         | set(sub.info.caller_ports)
                          | set(sub.info.constants)
                          | set(sub.info.helper_aliases)
                          | set(sub.info.closures)
-                         | set(sub.backref_fields) | {"reset"})
+                         | set(sub.backref_fields)
+                         | set(sub.backref_tuples)
+                         | set(sub.info.subcomponents)
+                         | set(sub.aliases) | {"reset"})
             if b not in sub_known:
                 self.diags.add(
                     ERROR, info, n, ctx,
@@ -2761,12 +4648,96 @@ class Scanner:
                     self.diags.add(
                         ERROR, info, n, ctx,
                         f"unknown name {nm!r} in dataclass method")
-            elif isinstance(n, (ast.Try, ast.Global, ast.Yield,
+            elif isinstance(n, ast.Try):
+                self._check_try(info, n, ctx)
+            elif isinstance(n, (ast.Global, ast.Yield,
                                 ast.Import, ast.ImportFrom)):
                 self.diags.add(
                     OUT_OF_DIALECT, info, n, ctx,
                     f"{type(n).__name__} in a dataclass method is "
                     f"outside the dialect")
+
+    def scan_module_body(self, info, root, ctx):
+        """Dialect scan of an extracted module-level helper body
+        (cluster 4): the Grill 8 purity rule is this scan - no s,
+        no dynamic calls, and nested module calls must themselves
+        resolve to extracted helpers."""
+        body_locals = assigned_names(root) | \
+            {a.arg for a in root.args.args} | \
+            {a.arg for a in root.args.kwonlyargs} | \
+            {n.name for n in ast.walk(root)
+             if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+        module_names = info.module_names()
+        for n in ast.walk(root):
+            if isinstance(n, ast.Call) \
+                    and isinstance(n.func, ast.Name):
+                fn = n.func.id
+                if fn in DYNAMIC_CALLS:
+                    if fn in ("getattr", "hasattr") \
+                            and id(n) in self._resolved:
+                        pass  # statically resolved: direct access
+                    else:
+                        self.diags.add(
+                            OUT_OF_DIALECT, info, n, ctx,
+                            f"call to {fn}(): dynamic Python - "
+                            f"the dialect excludes it (DESIGN.md "
+                            f"Grill 8: reachable code must be pure "
+                            f"over dialect types)")
+                elif fn in BUILTINS_OK or fn in EXCEPTION_NAMES \
+                        or fn in self.tr.dataclasses:
+                    pass
+                elif fn in module_names:
+                    obj = info.module_lookup(fn)
+                    if not isinstance(obj, type):
+                        key = self.tr.module_func_key(
+                            obj, info.module)
+                        if key is None \
+                                or key not in self.tr.module_helpers:
+                            self.diags.add(
+                                NOT_IMPLEMENTED, info, n, ctx,
+                                f"call to module-level function "
+                                f"{fn}(): not extractable as a "
+                                f"helper - outside the model's "
+                                f"source tree, or not a plain "
+                                f"function")
+                elif fn not in body_locals:
+                    self.diags.add(
+                        ERROR, info, n, ctx,
+                        f"call to unknown name {fn!r}")
+            elif isinstance(n, ast.Name) \
+                    and isinstance(n.ctx, ast.Load):
+                nm = n.id
+                if nm in body_locals or nm in BUILTINS_OK \
+                        or nm in module_names \
+                        or nm in self.tr.dataclasses \
+                        or nm in EXCEPTION_NAMES \
+                        or id(n) in self._resolved_names:
+                    pass
+                else:
+                    self.diags.add(
+                        ERROR, info, n, ctx,
+                        f"unknown name {nm!r}: not a local, "
+                        f"parameter, or module name")
+            elif isinstance(n, ast.Lambda):
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    "lambda in a helper body: the dialect "
+                    "excludes anonymous functions in "
+                    "interpretation code")
+            elif isinstance(n, ast.Try):
+                self._check_try(info, n, ctx)
+            elif isinstance(n, (ast.Global, ast.Nonlocal,
+                                ast.Yield, ast.YieldFrom, ast.Await,
+                                ast.Import, ast.ImportFrom)):
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    f"{type(n).__name__} in interpretation code "
+                    f"is outside the dialect")
+            elif isinstance(n, (ast.Set, ast.SetComp)):
+                self.diags.add(
+                    NOT_IMPLEMENTED, info, n, ctx,
+                    f"{type(n).__name__}: not yet implemented in "
+                    f"this build")
 
 
 # ----------------------------------------------------------------------
@@ -2775,12 +4746,14 @@ class Scanner:
 
 class Rewriter(ast.NodeTransformer):
     def __init__(self, plan, init_mode=False, dc_info=None,
-                 inf=None, dc_name=None):
+                 inf=None, dc_name=None, home=None):
         self.plan = plan
         self.info = plan.info if plan is not None else dc_info
         self.init_mode = init_mode
         self.inf = inf
         self.dc_name = dc_name
+        self.home = home  # module the body was written in, for
+                          # module-helper call resolution (cluster 4)
         self.env = None  # local types, seeded by begin_body
         # closure name -> interface name (for bare calls to methods)
         self.closure_ifc = {}
@@ -2912,6 +4885,40 @@ class Rewriter(ast.NodeTransformer):
         self.env = outer
         return node
 
+    def visit_Try(self, node):
+        # Cluster (7): Codon rejects tuple handlers, so
+        # `except (A, B):` expands to one handler per type, each
+        # with its own deep copy of the handler body.
+        handlers = []
+        for h in node.handlers:
+            if isinstance(h.type, ast.Tuple) and h.type.elts:
+                for i, e in enumerate(h.type.elts):
+                    hh = h if i == 0 else copy.deepcopy(h)
+                    hh.type = e if i == 0 else copy.deepcopy(e)
+                    handlers.append(hh)
+            else:
+                handlers.append(h)
+        node.handlers = handlers
+        if self.env is None:
+            return self.generic_visit(node)
+        node.body = [self.visit(b) for b in node.body]
+        for h in node.handlers:
+            if h.name:
+                self.env[h.name] = UNKNOWN
+            h.body = [self.visit(b) for b in h.body]
+        node.orelse = [self.visit(b) for b in node.orelse]
+        node.finalbody = [self.visit(b) for b in node.finalbody]
+        return node
+
+    def visit_AugAssign(self, node):
+        node = self.generic_visit(node)
+        if isinstance(node.op, ast.MatMult):
+            # PyMTL3's @= in update blocks is plain sequential
+            # assignment to a signal; Codon has no such operator.
+            out = ast.Assign(targets=[node.target], value=node.value)
+            return ast.copy_location(out, node)
+        return node
+
     def visit_For(self, node):
         if self.env is None:
             return self.generic_visit(node)
@@ -2923,6 +4930,56 @@ class Rewriter(ast.NodeTransformer):
         node.body = [self.visit(b) for b in node.body]
         node.orelse = [self.visit(b) for b in node.orelse]
         return node
+
+    def visit_ListComp(self, node):
+        return self._visit_comp(node, ast.ListComp)
+
+    def visit_GeneratorExp(self, node):
+        # Materialize: every dialect consumer of a genexp (sum,
+        # tuple, list, assignment, return) fully consumes it, and
+        # Codon list comprehensions carry the same semantics.
+        return self._visit_comp(node, ast.ListComp)
+
+    def visit_DictComp(self, node):
+        return self._visit_comp(node, ast.DictComp)
+
+    def _visit_comp(self, node, kind):
+        gens = []
+        if self.env is None or self.inf is None:
+            for g in node.generators:
+                g.iter = self.visit(g.iter)
+                g.target = self.visit(g.target)
+                g.ifs = [self.visit(i) for i in g.ifs]
+                gens.append(g)
+            if kind is ast.DictComp:
+                out = ast.DictComp(
+                    key=self.visit(node.key),
+                    value=self.visit(node.value), generators=gens)
+            else:
+                out = ast.ListComp(elt=self.visit(node.elt),
+                                   generators=gens)
+            return ast.copy_location(out, node)
+        outer = self.env
+        self.env = dict(outer)
+        try:
+            for g in node.generators:
+                g.iter = self.visit(g.iter)
+                elem = self.inf._iter_elem_type(
+                    g.iter, self.plan, self.env)
+                bind_type_env(g.target, elem, self.env)
+                g.target = self.visit(g.target)
+                g.ifs = [self.visit(i) for i in g.ifs]
+                gens.append(g)
+            if kind is ast.DictComp:
+                out = ast.DictComp(key=self.visit(node.key),
+                                   value=self.visit(node.value),
+                                   generators=gens)
+            else:
+                out = ast.ListComp(elt=self.visit(node.elt),
+                                   generators=gens)
+        finally:
+            self.env = outer
+        return ast.copy_location(out, node)
 
     def visit_AnnAssign(self, node):
         node = self.generic_visit(node)
@@ -2960,6 +5017,38 @@ class Rewriter(ast.NodeTransformer):
                               and e.value is None)
                         else _optional_wrap(inner, e)
                         for e in v.elts]
+                elif isinstance(v, ast.ListComp) \
+                        and not (isinstance(v.elt, ast.Constant)
+                                 and v.elt.value is None):
+                    v.elt = _optional_wrap(inner, v.elt)
+                else:
+                    vt = UNKNOWN
+                    if self.inf is not None:
+                        try:
+                            vt = self.inf.expr_type(
+                                v, self.plan, self.env or {})
+                        except Exception:
+                            vt = UNKNOWN
+                    elif isinstance(v, ast.Call) \
+                            and isinstance(v.func, ast.Attribute) \
+                            and is_s_attr(v.func):
+                        # Init-path rewriting has no Inference;
+                        # read the callee's recorded return type.
+                        nm = v.func.attr
+                        if nm in self.plan.helper_sigs:
+                            vt = self.plan.helper_sigs[nm][1]
+                        elif nm in self.plan.method_sigs:
+                            vt = self.plan.method_sigs[nm][1]
+                    if vt[0] == "list" and vt[1] == inner:
+                        tmp = ast.Name(id="_promoted_elem",
+                                       ctx=ast.Load())
+                        node.value = ast.ListComp(
+                            elt=_optional_wrap(inner, tmp),
+                            generators=[ast.comprehension(
+                                target=ast.Name(
+                                    id="_promoted_elem",
+                                    ctx=ast.Store()),
+                                iter=v, ifs=[], is_async=0)])
         if self.env is not None:
             t = self._env_type(node.value)
             for tgt in node.targets:
@@ -2968,6 +5057,12 @@ class Rewriter(ast.NodeTransformer):
 
     def visit_Call(self, node):
         node = self.generic_visit(node)
+        if is_s_attr(node.func) \
+                and node.func.attr in self.plan.callback_fields \
+                and _callback_sig(self.plan, node.func.attr) is None:
+            _holder, method = self.plan.callback_fields[node.func.attr]
+            node.func = ast.Attribute(value=node.func, attr=method)
+            return node
         if self.env is not None \
                 and isinstance(node.func, ast.Name) \
                 and node.func.id in ("getattr", "hasattr") \
@@ -2987,10 +5082,35 @@ class Rewriter(ast.NodeTransformer):
         folded = self._try_fold(node)
         if folded is not None:
             return folded
+        if isinstance(node.func, ast.Name) \
+                and node.func.id in ("tuple", "list") \
+                and len(node.args) == 1 and not node.keywords \
+                and isinstance(node.args[0], (ast.ListComp,
+                                              ast.GeneratorExp)):
+            # Codon rejects tuple(<comprehension over range>) and
+            # tuple(<list comp>); the dialect materializes every
+            # comprehension as a list (its consumers index, iterate
+            # and take len only), so the wrapper drops out. The arg
+            # was already visited by generic_visit above.
+            return node.args[0]
+        if isinstance(node.func, ast.Name) \
+                and self.home is not None and self.inf is not None:
+            obj = self.home.__dict__.get(node.func.id)
+            key = self.inf.tr.module_func_key(obj, self.home)
+            if key is not None \
+                    and key in self.inf.tr.module_helpers:
+                node.func = ast.Name(
+                    id=self.inf.tr.module_helpers[key]["emit"],
+                    ctx=ast.Load())
+                return node
         func = node.func
         plan, info = self.plan, self.info
         if plan is None:
             return node
+        if plan.ifc_arrays:
+            rw_node = self._rewrite_ifc_call(node, plan)
+            if rw_node is not None:
+                return rw_node
         if isinstance(func, ast.Attribute) and is_s_attr(func):
             a = func.attr
             if a in info.connections:
@@ -3013,6 +5133,40 @@ class Rewriter(ast.NodeTransformer):
                     attr=target, ctx=ast.Load())
         return node
 
+    def _rewrite_ifc_call(self, node, plan):
+        """Lower an interface-array call. A pass array rewrites to
+        its wired target (the index passes through); a dispatch
+        array rewrites to the generated _ifc_<name> helper, which
+        selects the arm. A .rdy() call maps to the target's
+        <callee>_rdy method."""
+        func = node.func
+        sub, rdy = None, False
+        if isinstance(func, ast.Subscript):
+            sub = func
+        elif isinstance(func, ast.Attribute) and func.attr == "rdy" \
+                and isinstance(func.value, ast.Subscript):
+            sub, rdy = func.value, True
+        if sub is None or not is_s_attr(sub.value) \
+                or sub.value.attr not in plan.ifc_arrays:
+            return None
+        name = sub.value.attr
+        arr = plan.ifc_arrays[name]
+        if arr["kind"] == "pass":
+            expr = _chain_ast(arr["template"], sub.slice)
+            if rdy:
+                expr.attr = expr.attr + "_rdy"
+                node.args, node.keywords = [], []
+            node.func = expr
+            return node
+        helper = "_ifc_" + name + ("_rdy" if rdy else "")
+        node.func = ast.Attribute(
+            value=ast.Name(id="s", ctx=ast.Load()), attr=helper,
+            ctx=ast.Load())
+        node.args = [sub.slice] + (list(node.args) if not rdy else [])
+        if rdy:
+            node.keywords = []
+        return node
+
     def visit_Attribute(self, node):
         node = self.generic_visit(node)
         folded = self._try_fold(node)
@@ -3031,9 +5185,23 @@ class Rewriter(ast.NodeTransformer):
                     value=sub.info.constants[node.attr])
         if is_s_attr(node) and node.attr in info.helper_aliases:
             node.attr = info.helper_aliases[node.attr]
+        if is_s_attr(node) and node.attr in plan.aliases:
+            out = ast.Name(id="s", ctx=ast.Load())
+            for hop in plan.aliases[node.attr]:
+                out = ast.Attribute(value=out, attr=hop,
+                                    ctx=ast.Load())
+            return ast.copy_location(out, node)
         return node
 
     def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) \
+                and node.id not in (self.env or {}):
+            info = self.info
+            if info is not None \
+                    and node.id in info.module_names():
+                obj = info.module_lookup(node.id)
+                if literal_const(obj):
+                    return ast.copy_location(literal_node(obj), node)
         if self.plan is None:
             return node
         if isinstance(node.ctx, ast.Load) \
@@ -3178,7 +5346,9 @@ class Emitter:
 
     def rewritten_body(self, plan, node, rename_self, arg_types=None):
         body = [copy.deepcopy(b) for b in node.body]
-        rw = Rewriter(plan, inf=self.inf)
+        rw = Rewriter(plan, inf=self.inf,
+                      home=plan.info.module if plan is not None
+                      else None)
         rw.begin_body(node, arg_types)
         body = [rw.visit(b) for b in body]
         if rename_self:
@@ -3191,7 +5361,9 @@ class Emitter:
             ret = ast.Return(value=copy.deepcopy(refv.body))
             ret.lineno = refv.lineno
             ret.end_lineno = refv.end_lineno
-            rw = Rewriter(plan, inf=self.inf)
+            rw = Rewriter(plan, inf=self.inf,
+                          home=plan.info.module if plan is not None
+                          else None)
             if rw.inf is not None:
                 rw.env = {}
                 largs = [a.arg for a in refv.args.args] + \
@@ -3282,12 +5454,57 @@ class Emitter:
             L.append(f"    def {mname}({sig}){ret_ann}:")
             body = [copy.deepcopy(b) for b in node.body]
             rw = Rewriter(None, dc_info=dc, inf=self.inf,
-                          dc_name=dc.name)
+                          dc_name=dc.name, home=dc.module)
             rw.begin_body(node, args)
             body = [rw.visit(b) for b in body]
             self.add_body(body, dc, f"method {dc.name}.{mname}",
                           "        ")
         L.append("")
+
+    # -- module-level helpers (cluster 4) --------------------------------
+
+    def _helper_default(self, rec, d):
+        if isinstance(d, ast.Name):
+            v = rec["info"].module_lookup(d.id)
+            if isinstance(v, (int, float, bool, str)):
+                return repr(v)
+        return ast.unparse(d)
+
+    def emit_module_helper(self, key):
+        rec = self.tr.module_helpers[key]
+        node = rec["node"]
+        sig = self.tr.module_sigs.get(key)
+        argnodes = list(node.args.args) + list(node.args.kwonlyargs)
+        defaults = [None] * (len(node.args.args)
+                             - len(node.args.defaults)) \
+            + list(node.args.defaults)
+        kw_defaults = list(node.args.kw_defaults)
+        parts = []
+        for i, a in enumerate(argnodes):
+            t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
+            d = defaults[i] if i < len(defaults) else None
+            if d is None and i >= len(node.args.args) \
+                    and kw_defaults:
+                d = kw_defaults[i - len(node.args.args)]
+            piece = f"{a.arg}: {codon_type(t)}"
+            if d is not None:
+                piece += f" = {self._helper_default(rec, d)}"
+            parts.append(piece)
+        ret = sig[1] if sig else NONE_T
+        ret_ann = f" -> {codon_type(ret)}" if ret != NONE_T else ""
+        self.L.append(f"def {rec['emit']}({', '.join(parts)})"
+                      f"{ret_ann}:")
+        body = [copy.deepcopy(b) for b in node.body]
+        rw = Rewriter(None, dc_info=rec["info"], inf=self.inf,
+                      home=rec["info"].module)
+        rw.begin_body(node, sig[0] if sig else None)
+        body = [rw.visit(b) for b in body]
+        if not body:
+            self.L.append("    pass")
+        else:
+            self.add_body(body, rec["info"],
+                          f"module helper {key[0]}.{key[1]}", "    ")
+        self.L.append("")
 
     # -- component classes -----------------------------------------------------
 
@@ -3312,14 +5529,25 @@ class Emitter:
         L, info = self.L, plan.info
         L.append(f"class {plan.key}:")
         all_fields = [(n, plan.field_types[n]) for n, _ in info.fields
-                      if n not in plan.dropped_fields]
+                      if n not in plan.dropped_fields
+                      and n not in plan.aliases
+                      and n not in plan.ifc_arrays
+                      and n not in plan.backref_fields
+                      and n not in plan.backref_tuples
+                      and n not in plan.callback_fields]
         all_fields += [(n, t) for n, t in plan.promoted.items()]
         for name, t in all_fields:
             L.append(f"    {name}: {codon_type(t)}")
         for attr in info.subcomponents:
             L.append(f"    {attr}: {plan.sub_plans[attr].key}")
         for name, tgt in plan.backref_fields.items():
-            L.append(f"    {name}: Optional[{tgt.key}]")
+            sig = _callback_sig(plan, name)
+            if sig is not None:
+                L.append(f"    {name}: {codon_type(('optional', ('callable', sig)))}")
+            else:
+                L.append(f"    {name}: Optional[{tgt.key}]")
+        for name, t in plan.backref_tuples.items():
+            L.append(f"    {name}: {codon_type(t)}")
         L.append("    reset: bool")
         L.append("")
         # __init__: zero state, then (root only) elaborated init.
@@ -3329,6 +5557,8 @@ class Emitter:
         for attr in info.subcomponents:
             L.append(f"        self.{attr} = {plan.sub_plans[attr].key}()")
         for name in plan.backref_fields:
+            L.append(f"        self.{name} = None")
+        for name in plan.backref_tuples:
             L.append(f"        self.{name} = None")
         L.append("        self.reset = False")
         if plan is self.root:
@@ -3368,7 +5598,93 @@ class Emitter:
         for name, node in plan.helpers().items():
             self.emit_callable(plan, name, ("fn", name),
                                plan.helper_sigs.get(name))
+        self._emit_ifc_helpers(plan)
         L.append("")
+
+    def _ifc_target_sig(self, plan, arm):
+        """(target plan, callee name, (arg types, ret)) for one
+        dispatch arm, walking sub-plans and component fields."""
+        cur = plan
+        segs = arm[:-1]
+        i = 0
+        while i < len(segs):
+            kind, val = segs[i]
+            if kind == "attr" and cur is not None:
+                if val in cur.sub_plans:
+                    cur = cur.sub_plans[val]
+                else:
+                    t = cur.field_types.get(val, (None,))
+                    if t[0] == "component":
+                        cur = self.inf.tr.plans.get(t[1])
+                    elif t[0] == "list" and t[1][0] == "component":
+                        cur = self.inf.tr.plans.get(t[1][1])
+                        i += 1  # consume the element subscript
+                    else:
+                        cur = None
+            i += 1
+        if cur is None or not arm or arm[-1][0] != "attr":
+            return None, None, None
+        callee = arm[-1][1]
+        return cur, callee, cur.method_sigs.get(callee)
+
+    def _emit_ifc_helpers(self, plan):
+        """Dispatch helpers for interface arrays whose index
+        selects among distinct subcomponents: one method per used
+        form, an if/elif over the index with one arm per wired
+        target."""
+        for name, arr in plan.ifc_arrays.items():
+            if arr["kind"] != "dispatch":
+                continue
+            forms = plan.ifc_forms.get(name, {"method"})
+            tgt, callee, sig = self._ifc_target_sig(plan, arr["arms"][0])
+            for form in sorted(forms):
+                if form == "rdy":
+                    arg_parts, ret, suffix = [], BOOL, "_rdy"
+                    fwd = ""
+                else:
+                    if sig is None:
+                        continue
+                    arg_parts, ret, suffix = [], sig[1], ""
+                    names = None
+                    if tgt is not None:
+                        mref = tgt.info.interfaces.get(callee,
+                                                       (None,))[0]
+                        if mref is not None and mref[0] == "fn":
+                            cnode = tgt.info.closures.get(mref[1])
+                            if cnode is not None:
+                                names = [a.arg for a in
+                                         cnode.args.args]
+                    if names is None or len(names) != len(sig[0]):
+                        names = [f"a{j}" for j in range(len(sig[0]))]
+                    arg_parts = [f"{names[j]}: {codon_type(sig[0][j])}"
+                                 for j in range(len(sig[0]))]
+                    fwd = ", ".join(names)
+                ret_ann = f" -> {codon_type(ret)}" \
+                    if ret != NONE_T else ""
+                self.L.append(
+                    f"    def _ifc_{name}{suffix}(self, _idx: int"
+                    + (", " + ", ".join(arg_parts) if arg_parts else "")
+                    + f"){ret_ann}:")
+                arms = arr["arms"]
+                for i, arm in enumerate(arms):
+                    kw = "if" if i == 0 else "elif"
+                    if i == len(arms) - 1 and len(arms) > 1:
+                        kw = "else"
+                    if kw != "else":
+                        self.L.append(f"        {kw} _idx == {i}:")
+                    else:
+                        self.L.append("        else:")
+                    chain = "self" + "".join(
+                        f".{v}" if k == "attr" else f"[{v[1]}]"
+                        for k, v in arm)
+                    if form == "rdy":
+                        call = f"{chain}_rdy()"
+                    else:
+                        call = f"{chain}({fwd})"
+                    self.L.append(
+                        f"            {'return ' if ret != NONE_T else ''}"
+                        f"{call}")
+                self.L.append("")
 
     def emit_callable(self, plan, emit_name, ref, sig, force_bool=False):
         body, node = self.closure_body(
@@ -3378,6 +5694,15 @@ class Emitter:
             argnodes = list(node.args.args) + list(node.args.kwonlyargs)
             defaults = [None] * (len(argnodes) - len(node.args.defaults)) \
                 + list(node.args.defaults)
+            if sig and argnodes and not node.args.kwonlyargs \
+                    and argnodes[0].arg in ("s", "self") \
+                    and len(argnodes) == len(sig[0]) + 1:
+                # A promoted class method: its first parameter is
+                # the component itself (the model's s), which _sig
+                # already excluded from the signature; the emitted
+                # method's self takes its place.
+                argnodes = argnodes[1:]
+                defaults = defaults[1:]
             kw_defaults = list(node.args.kw_defaults)
             parts = ["self"]
             for i, a in enumerate(argnodes):
@@ -3439,7 +5764,8 @@ class Emitter:
         info = plan.info
         classified_assigns = (
             set(info.interfaces) | set(info.caller_ports)
-            | set(info.helper_aliases) | set(info.block_regs))
+            | set(info.helper_aliases) | set(info.block_regs)
+            | set(info.port_fields))
         self._init_env = {}
         for name, b in plan.bindings.items():
             if b[0] == "literal":
@@ -3457,12 +5783,18 @@ class Emitter:
                 attr = stmt.targets[0].attr
                 if attr in classified_assigns:
                     continue
+                if attr in plan.aliases:
+                    continue
                 if attr in info.subcomponents:
                     sub = plan.sub_plans[attr]
                     self.L.append(
                         f"        self.{attr} = {sub.key}()")
+                    cb_rhs = self._cb_param_rhs(plan, sub, attr)
                     kwargs = []
                     for pname, b in sub.bindings.items():
+                        if pname in cb_rhs:
+                            kwargs.append(f"{pname}={cb_rhs[pname]}")
+                            continue
                         if b[0] == "literal":
                             kwargs.append(f"{pname}={b[1]!r}")
                         elif b[0] == "expr":
@@ -3475,9 +5807,17 @@ class Emitter:
                     self.L.append(
                         f"        self.{attr}._init_state("
                         f"{', '.join(kwargs)})")
+                    for cattr, fname, ochain in plan.callback_wiring:
+                        if cattr == attr:
+                            rhs = self._cb_wiring_rhs(
+                                plan, sub, fname, ochain)
+                            self.L.append(
+                                f"        self.{attr}.{fname} = {rhs}")
                     emitted_any = True
                     continue
                 if attr in plan.dropped_fields:
+                    continue
+                if attr in plan.ifc_arrays:
                     continue
                 self._emit_init_stmt(plan, stmt)
                 emitted_any = True
@@ -3487,6 +5827,33 @@ class Emitter:
                     and stmt.target.attr in info.connections:
                 continue
             if isinstance(stmt, ast.Expr):
+                if isinstance(stmt.value, ast.Call) \
+                        and isinstance(stmt.value.func, ast.Attribute):
+                    ach = _s_chain(stmt.value.func)
+                    hit = None
+                    if ach and len(ach) >= 2:
+                        for oc, meth, fld, vchains in plan.attach_wiring:
+                            if tuple(ach[:-1]) == oc and ach[-1] == meth:
+                                hit = (fld, vchains)
+                                break
+                    if hit is not None:
+                        fld, vchains = hit
+                        lhs = "self" + "".join(f".{a}" for a in ach[:-1])
+                        if len(vchains) == 1:
+                            rhs = "self" + "".join(
+                                f".{a}" for a in vchains[0])
+                        else:
+                            rhs = "(" + ", ".join(
+                                "self" + "".join(f".{a}" for a in vc)
+                                for vc in vchains) + ")"
+                        self.L.append(f"        {lhs}.{fld} = {rhs}")
+                        emitted_any = True
+                        continue
+                decl_name = _setattr_decl_name(plan, stmt)
+                if decl_name is not None:
+                    self._emit_sub_construction(plan, decl_name)
+                    emitted_any = True
+                    continue
                 if _is_backref_call(stmt.value):
                     # A back-reference declaration (pattern A):
                     # emit the wiring here, in _init_state - the
@@ -3525,7 +5892,69 @@ class Emitter:
             return None
         return stmt.body if v else stmt.orelse
 
+    def _cb_wiring_rhs(self, plan, sub, fname, ochain):
+        base = "self" + "".join(f".{a}" for a in ochain)
+        if _callback_sig(sub, fname) is not None:
+            return f"{base}.{sub.callback_fields[fname][1]}"
+        return base
+
+    def _cb_param_rhs(self, plan, sub, attr):
+        out = {}
+        fields = dict(sub.info.fields)
+        for cattr, fname, ochain in plan.callback_wiring:
+            if cattr != attr:
+                continue
+            stmt = fields.get(fname)
+            if isinstance(stmt, ast.Assign) \
+                    and isinstance(stmt.value, ast.Name):
+                out[stmt.value.id] = self._cb_wiring_rhs(
+                    plan, sub, fname, ochain)
+        return out
+
+    def _emit_sub_construction(self, plan, attr):
+        sub = plan.sub_plans[attr]
+        self.L.append(f"        self.{attr} = {sub.key}()")
+        cb_rhs = self._cb_param_rhs(plan, sub, attr)
+        kwargs = []
+        for pname, b in sub.bindings.items():
+            if pname in cb_rhs:
+                kwargs.append(f"{pname}={cb_rhs[pname]}")
+                continue
+            if b[0] == "literal":
+                kwargs.append(f"{pname}={b[1]!r}")
+            elif b[0] == "expr":
+                expr_node = ast.parse(b[1], mode="eval").body
+                expr_node = Rewriter(plan).visit(expr_node)
+                expr_node = RenameS("self").visit(expr_node)
+                kwargs.append(f"{pname}={ast.unparse(expr_node)}")
+        self.L.append(
+            f"        self.{attr}._init_state({', '.join(kwargs)})")
+        for cattr, fname, ochain in plan.callback_wiring:
+            if cattr == attr:
+                rhs = self._cb_wiring_rhs(
+                    plan, plan.sub_plans[attr], fname, ochain)
+                self.L.append(f"        self.{attr}.{fname} = {rhs}")
+
     def _emit_init_stmt(self, plan, stmt):
+        if _is_ifc_stmt(plan, stmt):
+            return
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                and isinstance(stmt.targets[0], ast.Attribute) \
+                and isinstance(stmt.targets[0].value, ast.Attribute) \
+                and isinstance(stmt.targets[0].value.value, ast.Name) \
+                and stmt.targets[0].value.value.id == "s":
+            key = (stmt.targets[0].value.attr, stmt.targets[0].attr)
+            if key in plan.callback_stmts:
+                rhs = self._cb_wiring_rhs(
+                    plan, plan.sub_plans[key[0]], key[1],
+                    plan.callback_stmts[key])
+                self.L.append(
+                    f"        self.{key[0]}.{key[1]} = {rhs}")
+                return
+        decl_name = _setattr_decl_name(plan, stmt)
+        if decl_name is not None:
+            self._emit_sub_construction(plan, decl_name)
+            return
         st = _StripElab().visit(copy.deepcopy(stmt))
         # Constant-fold the RHS of assignments against everything
         # known at generation time (bindings + locals folded so far).
@@ -3562,6 +5991,9 @@ class Emitter:
         L.append("")
         for dc in self.topo_dataclasses():
             self.emit_dataclass(dc)
+        for key in sorted(tr.module_helpers,
+                          key=lambda k: tr.module_helpers[k]["emit"]):
+            self.emit_module_helper(key)
         for plan in self.topo_plans():
             self.emit_component(plan)
 
@@ -3702,22 +6134,36 @@ class Emitter:
                 # representation and are not per-tick checkable state.
                 return
             if k in ("int", "bool", "bits"):
-                read = path if not guards else \
-                    f"({path} if {cond()} else {zero_value(t)})"
+                if k == "bits":
+                    # The field-table ABI is int-only: convert at
+                    # the leaf boundary.
+                    read = f"int({path})" if not guards else \
+                        f"(int({path}) if {cond()} else 0)"
+                    write = wrap([f"{path} = UInt[{t[1]}]({{val}})"])
+                else:
+                    read = path if not guards else \
+                        f"({path} if {cond()} else {zero_value(t)})"
+                    write = wrap([f"{path} = {{val}}"])
                 leaves.append({
                     "name": name, "type": "bool" if k == "bool" else "int",
-                    "read": read, "write": wrap([f"{path} = {{val}}"])})
+                    "read": read, "write": write})
             elif k == "optional":
                 inner = t[1]
                 if inner[0] in ("str", "float"):
                     return
                 if inner[0] in ("int", "bool", "bits"):
                     has = cond(f"{path} is not None")
+                    if inner[0] == "bits":
+                        rd = f"(int({path}) if {has} else 0)"
+                        wr = wrap([f"{path} = UInt[{inner[1]}]({{val}})"])
+                    else:
+                        rd = f"({path} if {has} else 0)"
+                        wr = wrap([f"{path} = {{val}}"])
                     leaves.append({
                         "name": name, "type":
                             "bool" if inner[0] == "bool" else "int",
-                        "read": f"({path} if {has} else 0)",
-                        "write": wrap([f"{path} = {{val}}"])})
+                        "read": rd,
+                        "write": wr})
                     leaves.append({
                         "name": name + "#present", "type": "int",
                         "read": f"(1 if {has} else 0)",
@@ -3743,7 +6189,12 @@ class Emitter:
 
         def walk_plan(plan, base_expr, prefix, instance):
             for fname, _ in plan.info.fields:
-                if fname in plan.dropped_fields:
+                if fname in plan.dropped_fields \
+                        or fname in plan.aliases \
+                        or fname in plan.ifc_arrays \
+                        or fname in plan.backref_fields \
+                        or fname in plan.backref_tuples \
+                        or fname in plan.callback_fields:
                     continue
                 t = plan.field_types[fname]
                 expr = f"{base_expr}.{fname}"
@@ -3806,9 +6257,12 @@ class Emitter:
 
     # -- method exports ---------------------------------------------------------
 
-    def _flatten_arg(self, aname, t, params, builds):
+    def _flatten_arg(self, aname, t, params, builds, caps=None):
         """Flatten one method argument into export params; returns the
-        expression to pass to the method."""
+        expression to pass to the method. A list flattens to a count
+        parameter plus the per-index flattened element params, capped
+        at the capacity proven by the cap tree (step A); the build
+        line reconstructs the list truncated to the count."""
         if t[0] in ("int", "bool", "str", "float", "bits"):
             params.append((aname, "int"))
             if t[0] == "bool":
@@ -3817,26 +6271,46 @@ class Emitter:
             return aname
         if t[0] == "dataclass":
             dc = self.tr.dataclasses[t[1]]
+            sub = caps[1] if caps and caps[0] == "dc" else {}
             vals = []
             for fname, ft, _ in dc.fields:
                 vals.append(self._flatten_arg(
-                    f"{aname}_{fname}", ft, params, builds))
+                    f"{aname}_{fname}", ft, params, builds,
+                    sub.get(fname)))
             builds.append(f"{aname} = {t[1]}({', '.join(vals)})")
             return aname
         if t[0] == "optional":
             inner_params = []
-            expr = self._flatten_arg(aname, t[1], inner_params, builds)
+            sub = caps[1] if caps and caps[0] == "opt" else None
+            expr = self._flatten_arg(aname, t[1], inner_params, builds,
+                                     sub)
             params.extend(inner_params)
             params.append((f"{aname}_present", "int"))
             return f"({expr} if {aname}_present != 0 else None)"
         if t[0] == "tuple":
-            vals = [self._flatten_arg(f"{aname}_{i}", et, params, builds)
-                    for i, et in enumerate(t[1])]
+            subs = caps[1] if caps and caps[0] == "tuple" \
+                else [None] * len(t[1])
+            vals = [self._flatten_arg(f"{aname}_{i}", et, params,
+                                      builds, s)
+                    for i, (et, s) in enumerate(zip(t[1], subs))]
             return "(" + ", ".join(vals) + ")"
+        if t[0] == "list":
+            cap, sub = caps[1], caps[2]
+            params.append((f"{aname}_count", "int"))
+            vals = [self._flatten_arg(f"{aname}_{i}", t[1], params,
+                                      builds, sub)
+                    for i in range(cap)]
+            builds.append(
+                f"{aname} = [{', '.join(vals)}][:{aname}_count]")
+            return aname
         params.append((aname, "int"))
         return aname
 
     def _return_exports(self, ifc, call, ret, args_sig):
+        if not exportable_ret_v1(ret, self.tr.dataclasses):
+            # A+B shape: the recursive projector.
+            self._project_exports(ifc, call, ret, args_sig, [])
+            return
         L = self.L
         sig = ", ".join(["h: int"] + [f"{n}: int" for n in args_sig])
 
@@ -3903,6 +6377,88 @@ class Emitter:
         else:
             one("", [f"return {call}"])
 
+    def _project_exports(self, ifc, call, ret, args_sig, builds):
+        """A+B projection for return shapes outside the v1 grammar
+        (nested dataclasses, dataclass/str/list elements and fields,
+        list-carrying dataclasses). One int export per scalar leaf,
+        following the v1 naming where a v1 shape exists: dataclass
+        fields and tuple elements extend the suffix, optionals gain
+        a _present companion. Lists gain a _count export plus
+        indexed element exports (the index rides as an extra
+        trailing int parameter, so no capacity proof is needed on
+        the return side); strs gain _len and indexed _chr exports.
+        Every body binds r = call once; a leaf under a guard (an
+        enclosing Optional or a list index bound) folds the guard
+        into a conditional that returns 0 when it fails."""
+        acc = []  # (suffix, extra_params, body_line)
+
+        def leaf(suffix, params, core, guard):
+            if guard:
+                acc.append((suffix, params,
+                            f"return {core} if {guard} else 0"))
+            else:
+                acc.append((suffix, params, f"return {core}"))
+
+        def proj(suffix, expr, t, guard, params):
+            if t == NONE_T:
+                acc.append((suffix, params, "return 0"))
+                return
+            k = t[0]
+            if k in ("int", "bits"):
+                leaf(suffix, params,
+                     f"int({expr})" if k == "bits" else expr, guard)
+            elif k == "bool":
+                leaf(suffix, params, f"(1 if {expr} else 0)", guard)
+            elif k == "str":
+                leaf(suffix + "_len", params, f"len({expr})", guard)
+                ci = f"idx{len(params)}"
+                cond = f"{ci} < len({expr})"
+                if guard:
+                    cond = f"{guard} and {cond}"
+                acc.append((suffix + "_chr", params + [ci],
+                            f"return ord({expr}[{ci}]) "
+                            f"if {cond} else 0"))
+            elif k == "tuple":
+                for i, e in enumerate(t[1]):
+                    proj(f"{suffix}_{i}", f"{expr}[{i}]", e,
+                         guard, params)
+            elif k == "dataclass":
+                dc = self.tr.dataclasses[t[1]]
+                for fname, ft, _ in dc.fields:
+                    proj(f"{suffix}_{fname}", f"{expr}.{fname}", ft,
+                         guard, params)
+            elif k == "optional":
+                cond = f"{expr} is not None"
+                if guard:
+                    cond = f"{guard} and {cond}"
+                acc.append((suffix + "_present", params,
+                            f"return 1 if {cond} else 0"))
+                proj(suffix, expr, t[1], cond, params)
+            elif k == "list":
+                ip = f"idx{len(params)}"
+                leaf(suffix + "_count", params, f"len({expr})", guard)
+                eguard = f"{ip} < len({expr})"
+                if guard:
+                    eguard = f"{guard} and {eguard}"
+                proj(suffix + "_elem", f"{expr}[{ip}]", t[1],
+                     eguard, params + [ip])
+            else:
+                raise AssertionError(f"unprojectable type {t}")
+
+        proj("", "r", ret, None, [])
+        sig_head = ", ".join(["h: int"] + [f"{n}: int"
+                                           for n in args_sig])
+        L = self.L
+        for suffix, params, body in acc:
+            sig = sig_head + "".join(f", {p}: int" for p in params)
+            L.append("@export")
+            L.append(f"def eng_{ifc}{suffix}({sig}) -> int:")
+            for b in builds:
+                L.append(f"    {b}")
+            L.append(f"    r = {call}")
+            L.append(f"    {body}")
+            L.append("")
+
     def emit_method_exports(self):
         root = self.root
         for ifc, (mref, rref, _) in root.info.interfaces.items():
@@ -3916,8 +6472,9 @@ class Emitter:
             call_args = []
             for i, an in enumerate(argnames):
                 t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
-                call_args.append(self._flatten_arg(an, t, params,
-                                                   builds))
+                call_args.append(self._flatten_arg(
+                    an, t, params, builds,
+                    self.tr._caps_for_type(t)))
             args_sig = [n for n, _ in params]
             call = f"INSTS[h].{ifc}({', '.join(call_args)})"
             if builds:
@@ -3944,7 +6501,8 @@ class Emitter:
                     t = rsig[0][i] if rsig and i < len(rsig[0]) \
                         else UNKNOWN
                     rcall_args.append(self._flatten_arg(
-                        an, t, rparams, rbuilds))
+                        an, t, rparams, rbuilds,
+                        self.tr._caps_for_type(t)))
                 rsig_str = ", ".join(
                     ["h: int"] + [f"{n}: int" for n, _ in rparams])
                 L.append("@export")
@@ -3952,6 +6510,68 @@ class Emitter:
                 for b in rbuilds:
                     L.append(f"    {b}")
                 L.append(f"    return 1 if INSTS[h].{ifc}_rdy"
+                         f"({', '.join(rcall_args)}) else 0")
+                L.append("")
+        # Root port aliases (cluster 6): the alias is part of the
+        # root's interface surface, so it gains forwarding exports
+        # onto the owning subcomponent's interface methods.
+        for name, chain in root.aliases.items():
+            resolved = self.inf._resolve_chain_ifc(root, chain) \
+                if self.inf is not None else None
+            if resolved is None:
+                continue
+            tplan, ifc = resolved
+            if ifc not in tplan.info.interfaces:
+                continue
+            mref, rref, _ = tplan.info.interfaces[ifc]
+            sig = tplan.method_sigs.get(ifc)
+            mnode = tplan.info.closures[mref[1]] \
+                if mref and mref[0] == "fn" \
+                and mref[1] in tplan.info.closures else None
+            argnames = [a.arg for a in mnode.args.args] \
+                if mnode else []
+            params, builds = [], []
+            call_args = []
+            for i, an in enumerate(argnames):
+                t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
+                call_args.append(self._flatten_arg(
+                    an, t, params, builds,
+                    self.tr._caps_for_type(t)))
+            args_sig = [n for n, _ in params]
+            call = (f"INSTS[h].{'.'.join(chain)}"
+                    f"({', '.join(call_args)})")
+            if builds:
+                self._return_exports_with_builds(
+                    name, call, sig[1] if sig else NONE_T, args_sig,
+                    builds)
+            else:
+                self._return_exports(name, call,
+                                     sig[1] if sig else NONE_T,
+                                     args_sig)
+            if rref is not None:
+                L = self.L
+                rnode = tplan.info.closures[rref[1]] \
+                    if rref and rref[0] == "fn" \
+                    and rref[1] in tplan.info.closures else None
+                rargnames = [a.arg for a in rnode.args.args] \
+                    if rnode else []
+                rsig = tplan.rdy_sigs.get(ifc)
+                rparams, rbuilds = [], []
+                rcall_args = []
+                for i, an in enumerate(rargnames):
+                    t = rsig[0][i] if rsig and i < len(rsig[0]) \
+                        else UNKNOWN
+                    rcall_args.append(self._flatten_arg(
+                        an, t, rparams, rbuilds,
+                        self.tr._caps_for_type(t)))
+                rsig_str = ", ".join(
+                    ["h: int"] + [f"{n}: int" for n, _ in rparams])
+                L.append("@export")
+                L.append(f"def eng_{name}_rdy({rsig_str}) -> int:")
+                for b in rbuilds:
+                    L.append(f"    {b}")
+                L.append(f"    return 1 if INSTS[h]."
+                         f"{'.'.join(chain)}_rdy"
                          f"({', '.join(rcall_args)}) else 0")
                 L.append("")
 
@@ -3975,6 +6595,11 @@ class Emitter:
                 L.append(f"    {b}")
             L.append(f"    return 1 if {call} else 0")
             L.append("")
+        elif ret[0] in ("tuple", "dataclass", "optional", "list"):
+            # Composite return with arg builds: the old fall-through
+            # emitted the raw call as an int (broken); the A+B
+            # projector emits the real per-leaf exports.
+            self._project_exports(ifc, call, ret, args_sig, builds)
         else:
             L.append("@export")
             L.append(f"def eng_{ifc}({sig}) -> int:")
@@ -4144,6 +6769,7 @@ def main():
     if dut is not None:
         try:
             root_plan = tr.build_root(dut)
+            tr.collect_module_helpers()
             inf = Inference(tr)
             tr.inf = inf
             inf.run()
