@@ -26,6 +26,9 @@ NBITS = 8
 SEQ = [10, 20, 200, 100, 5]
 
 meta = json.load(open("fields.json"))
+assert meta.get("fields_mode") == "all", (
+    "gen_tb does full-state compares: generate with "
+    "--fields-mode all (interface mode would compare nothing)")
 FIELDS = meta["fields"]
 
 lib = ctypes.CDLL("./libgenengine.so")

@@ -851,6 +851,119 @@ def s_field_of(target):
     return None
 
 
+def _walk_own(roots):
+    """Walk root nodes without entering nested function or
+    lambda scopes (their params are their own). A lone callable
+    passed as [node] is walked through its body; a def appearing
+    among several roots (a construct's statement list carries
+    the closure defs themselves, enumerated separately as their
+    own bodies) is not entered."""
+    own = roots[0] if len(roots) == 1 and isinstance(
+        roots[0], (ast.FunctionDef, ast.AsyncFunctionDef,
+                   ast.Lambda)) else None
+    stack = list(roots)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                          ast.Lambda)) and n is not own:
+            continue
+        yield n
+        stack.extend(ast.iter_child_nodes(n))
+
+
+def _s_field_target(target):
+    """Field name if target is exactly s.<f> (a whole-field
+    store), else None."""
+    if isinstance(target, ast.Attribute) \
+            and isinstance(target.value, ast.Name) \
+            and target.value.id == "s":
+        return target.attr
+    return None
+
+
+def _whole_param_stores(roots, pname):
+    """Fields s.<f> that the roots store the parameter pname
+    into whole (s.<f> = pname)."""
+    out = set()
+    for n in _walk_own(roots):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                and isinstance(n.value, ast.Name) \
+                and n.value.id == pname:
+            f = _s_field_target(n.targets[0])
+            if f is not None:
+                out.add(f)
+    return out
+
+
+def _bundle_slot_reads(bodies, fields, src_node, pname):
+    """The field side of the S-B2 fatal conjunction, over every
+    body of one plan (each body is a list of root nodes). The
+    family starts as the fields the parameter is stored whole
+    into and grows by whole-field moves between family fields
+    (the pending->state commit). The conjunction holds when
+    every store to a family field is None, the parameter itself
+    (in its own callee), or a family move; at least one None
+    store exists (the seed); and some family field is
+    attribute-read downstream - directly (s.<f>.<attr>) or via a
+    plain local alias (x = s.<f>; x.<attr>) in the same body.
+    Returns the attribute-read family fields, or an empty set
+    when the conjunction does not hold."""
+    fam = set(fields)
+    changed = True
+    while changed:
+        changed = False
+        for roots in bodies:
+            for n in _walk_own(roots):
+                if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                        and isinstance(n.value, ast.Attribute):
+                    f = _s_field_target(n.targets[0])
+                    g = _s_field_target(n.value)
+                    if f is not None and g in fam and f not in fam:
+                        fam.add(f)
+                        changed = True
+    none_seen = False
+    for roots in bodies:
+        for n in _walk_own(roots):
+            if isinstance(n, ast.Assign):
+                for tgt in n.targets:
+                    f = _s_field_target(tgt)
+                    if f is None or f not in fam:
+                        continue
+                    v = n.value
+                    if isinstance(v, ast.Constant) and v.value is None:
+                        none_seen = True
+                    elif isinstance(v, ast.Name) and v.id == pname \
+                            and roots == [src_node]:
+                        pass  # the store under examination
+                    elif _s_field_target(v) in fam:
+                        pass  # a move between family fields
+                    else:
+                        return set()
+            elif isinstance(n, ast.AugAssign):
+                if _s_field_target(n.target) in fam:
+                    return set()
+    if not none_seen:
+        return set()
+    read = set()
+    for roots in bodies:
+        aliases = {}
+        for n in _walk_own(roots):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                    and isinstance(n.targets[0], ast.Name):
+                g = _s_field_target(n.value)
+                if g in fam:
+                    aliases[n.targets[0].id] = g
+        for n in _walk_own(roots):
+            if isinstance(n, ast.Attribute):
+                g = _s_field_target(n.value)
+                if g in fam:
+                    read.add(g)
+                elif isinstance(n.value, ast.Name) \
+                        and n.value.id in aliases:
+                    read.add(aliases[n.value.id])
+    return read
+
+
 def s_attr_write_lines(block_node):
     """field -> [line offsets] for writes to s.<field> in a block."""
     out = {}
@@ -3194,6 +3307,33 @@ class ModelInfo:
 # Dataclass analysis
 # ----------------------------------------------------------------------
 
+def _unquote_fwd(text):
+    """A quoted forward reference in INNER position: the
+    string's content is the annotation it names. ast.unparse
+    renders a string annotation with its quotes, so
+    Optional["MemUopType"] arrives as Optional['MemUopType']
+    and the Optional arm's slice is the quoted name - which
+    classifies UNKNOWN, losing the declared shape entirely
+    (COMPANION link 5: FUCompleteBundle's
+    Optional["MemUopType"] fell back to the bare int = None
+    fiction). Only the inner position unquotes: a WHOLE
+    annotation that is a quoted name stays UNKNOWN, as at
+    baseline - FUOperandReq's uop_type: "MemUopType" is
+    typed by producer evidence (Optional[int]), and
+    declaring it from the name alone would anchor the field
+    to the bare scalar its None default contradicts."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] in "'\"" \
+            and text[-1] == text[0]:
+        try:
+            inner = ast.literal_eval(text)
+        except Exception:
+            inner = None
+        if isinstance(inner, str):
+            return inner
+    return text
+
+
 def annotation_type(text):
     text = text.strip()
     simple = {"int": INT, "bool": BOOL, "str": STR, "float": FLOAT}
@@ -3223,7 +3363,8 @@ def annotation_type(text):
         # (inst: Any / inst: object) classify here.
         return UNKNOWN
     if text.startswith("Optional[") and text.endswith("]"):
-        inner = annotation_type(text[len("Optional["):-1])
+        inner = annotation_type(
+            _unquote_fwd(text[len("Optional["):-1]))
         return ("optional", inner) if inner != UNKNOWN else UNKNOWN
     if text.startswith("List[") and text.endswith("]"):
         inner = annotation_type(text[len("List["):-1])
@@ -3266,6 +3407,50 @@ def annotation_type(text):
     return UNKNOWN
 
 
+def _enum_scalar_type(obj):
+    """The compiled representation of an Enum class's members: the
+    scalar type of their values, or None when obj is not an Enum
+    class with uniform scalar values. Stage F's fold unwraps a
+    member ACCESS to its .value literal; a member stored into a
+    field lands as exactly that value."""
+    if not (isinstance(obj, type) and issubclass(obj, enum_mod.Enum)):
+        return None
+    vals = [m.value for m in obj]
+    if not vals:
+        return None
+    if all(isinstance(v, bool) for v in vals):
+        return BOOL
+    if all(isinstance(v, int) for v in vals):
+        return INT
+    if all(isinstance(v, str) for v in vals):
+        return STR
+    return None
+
+
+def _fold_enum_field_type(t, module):
+    """S-B2 rider 2 (plain-Enum field materialization): a dataclass
+    field whose declared type names a plain Enum (or an Optional
+    of one) is typed by the enum's VALUE type - the stage-F fold's
+    field-surface dual. Without the fold the field classifies as
+    ("dataclass", name) and the mirror emits the enum's name with
+    no definition anywhere (an Enum is not a dataclass, so no
+    DataclassInfo materializes it) and the engine cannot build:
+    IQIssueReq.uop_type: Optional[MemUopType] was the proven
+    instance. Resolution reads the name the model itself declared,
+    in the home module's namespace - a declaration read, not an
+    inference across components."""
+    if module is None or not isinstance(t, tuple):
+        return t
+    if len(t) == 2 and t[0] == "dataclass":
+        st = _enum_scalar_type(module.__dict__.get(t[1]))
+        return st if st is not None else t
+    if len(t) == 2 and t[0] == "optional":
+        inner = _fold_enum_field_type(t[1], module)
+        if inner != t[1]:
+            return ("optional", inner)
+    return t
+
+
 class DataclassInfo:
     def __init__(self, cls):
         self.cls = cls
@@ -3281,6 +3466,13 @@ class DataclassInfo:
         self.fields = []        # (name, Type, default_text or None)
         self.factory_fields = set()  # names whose default came
                                 # from a default_factory (BL-2 M1)
+        self.python_only_fields = set()  # names whose field()
+                                # metadata carries the
+                                # codon_cl_python_only marker (S-A):
+                                # the Python dataclass carries the
+                                # field, the generated mirror drops
+                                # it (emission sites consult this
+                                # set; analysis keeps the field).
         self.methods = {}       # name -> FunctionDef (plain methods)
         defaults = {}
         for stmt in class_node.body:
@@ -3292,6 +3484,7 @@ class DataclassInfo:
                     and isinstance(stmt.target, ast.Name):
                 name = stmt.target.id
                 t = annotation_type(ast.unparse(stmt.annotation))
+                t = _fold_enum_field_type(t, self.module)
                 dnode = stmt.value if stmt.value is not None \
                     else defaults.get(name)
                 dtext = None
@@ -3308,6 +3501,27 @@ class DataclassInfo:
                         # instead, so the mirror's default is the
                         # value Python would produce.
                         kws = {k.arg: k.value for k in dnode.keywords}
+                        if "metadata" in kws:
+                            # S-A python-only marker: a field
+                            # declared field(...,
+                            # metadata={"codon_cl_python_only":
+                            # True}) is Python-land state (e.g.
+                            # InstSnapshot.pyisa_inst, the live
+                            # pyisa back-reference) with no
+                            # compiled form. The mirror drops it;
+                            # without the marker an Any-typed field
+                            # would emit as an int slot whose None
+                            # default Codon cannot realize.
+                            try:
+                                md = eval(compile(
+                                    ast.Expression(kws["metadata"]),
+                                    "<dcmeta>", "eval"),
+                                    dict(self.module.__dict__))
+                            except Exception:
+                                md = None
+                            if isinstance(md, dict) and md.get(
+                                    "codon_cl_python_only"):
+                                self.python_only_fields.add(name)
                         if "default_factory" in kws:
                             self.factory_fields.add(name)
                             fsrc = ast.unparse(kws["default_factory"])
@@ -3867,7 +4081,10 @@ class Translator:
             first = obj.__code__.co_firstlineno
         except Exception:
             return None
-        if not (node.lineno <= first <= (node.end_lineno or first)):
+        # A decorated def's code object starts at its first
+        # decorator line, above the AST node's def line.
+        start = node.lineno - len(node.decorator_list)
+        if not (start <= first <= (node.end_lineno or first)):
             return None
         try:
             home_file = inspect.getsourcefile(home_module)
@@ -3972,13 +4189,113 @@ class Translator:
                     # helper may construct or consume types no
                     # component module ever imports.
                     self.scan_module_dataclasses(dinfo)
-                    self.module_helpers[key] = {
-                        "node": dnode, "info": dinfo}
-                    self.module_sigs[key] = (
-                        [UNKNOWN] * len(dnode.args.args), NONE_T)
-                    work.append((dnode, dinfo))
+                    rec = {"node": dnode, "info": dinfo}
+                    # S-C: the seam's declared forms. A def
+                    # carrying @codon_cl_extern("sym") is an
+                    # extern declaration: its signature is its
+                    # annotations (the def IS the declaration),
+                    # its body (a Python-land ctypes forwarder)
+                    # is never walked, scanned, or translated -
+                    # the Emitter renders a Codon @C declaration
+                    # for the symbol. A def carrying
+                    # @codon_cl_python_only exists only in
+                    # Python-land: its return is seeded from its
+                    # annotation and the Emitter renders a stub
+                    # returning that type's zero value; its body
+                    # is likewise never walked or scanned.
+                    decos = _deco_names(dnode)
+                    sig = ([UNKNOWN] * len(dnode.args.args),
+                           NONE_T)
+                    if "codon_cl_extern" in decos:
+                        sym = None
+                        for d in dnode.decorator_list:
+                            f = d.func if isinstance(d, ast.Call) \
+                                else None
+                            if f is not None \
+                                    and ((isinstance(f, ast.Name)
+                                          and f.id == "codon_cl_extern")
+                                         or (isinstance(f, ast.Attribute)
+                                             and f.attr
+                                             == "codon_cl_extern")) \
+                                    and d.args \
+                                    and isinstance(d.args[0],
+                                                   ast.Constant) \
+                                    and isinstance(d.args[0].value, str):
+                                sym = d.args[0].value
+                        if sym is not None:
+                            rec["extern"] = sym
+                            args = [annotation_type(ast.unparse(
+                                        a.annotation))
+                                    if a.annotation is not None
+                                    else UNKNOWN
+                                    for a in dnode.args.args]
+                            args += [annotation_type(ast.unparse(
+                                        a.annotation))
+                                     if a.annotation is not None
+                                     else UNKNOWN
+                                     for a in dnode.args.kwonlyargs]
+                            ret = annotation_type(ast.unparse(
+                                dnode.returns)) \
+                                if dnode.returns is not None \
+                                else NONE_T
+                            sig = (args, ret)
+                    elif "codon_cl_python_only" in decos:
+                        rec["python_only"] = True
+                        if dnode.returns is not None:
+                            sig = (sig[0], annotation_type(
+                                ast.unparse(dnode.returns)))
+                    else:
+                        # COMPANION (link 4, T-ann): a plain
+                        # helper's parameter annotations are
+                        # declarations, exactly as the declared
+                        # forms above treat theirs (and as
+                        # _declared_ret already treats a plain
+                        # def's return annotation in
+                        # process_body). A parameter whose
+                        # annotation parses to a complete type is
+                        # seeded with it here, and the slot is
+                        # recorded declared: Inference.
+                        # _record_args never merges call-site
+                        # evidence into a declared slot, so
+                        # harvest cannot move it. The case that
+                        # priced this: _make_direct_fault_info's
+                        # fault_addr, declared int at both ends
+                        # (the call site passes int; FaultInfo.
+                        # fault_addr is int), harvested BOOL
+                        # because the sole call site's argument
+                        # is an `or` fallback, which expr_type
+                        # types BOOL by its BoolOp arm. An
+                        # annotation that does not parse
+                        # complete declares nothing - the slot
+                        # stays harvest's, exactly as before.
+                        args = list(sig[0])
+                        declared = set()
+                        for i, a in enumerate(dnode.args.args):
+                            if a.annotation is None:
+                                continue
+                            t = annotation_type(
+                                ast.unparse(a.annotation))
+                            if type_complete(t):
+                                args[i] = t
+                                declared.add(i)
+                        if declared:
+                            rec["declared_params"] = declared
+                            sig = (args, sig[1])
+                    self.module_helpers[key] = rec
+                    self.module_sigs[key] = sig
+                    if "extern" not in rec \
+                            and "python_only" not in rec:
+                        work.append((dnode, dinfo))
         used = {}
         for key in sorted(self.module_helpers):
+            rec = self.module_helpers[key]
+            if "extern" in rec:
+                # An extern's emit name is its C symbol: call
+                # sites rewrite to it and the declaration is
+                # emitted under it (see Emitter).
+                used[rec["extern"]] = key
+                rec["emit"] = rec["extern"]
+                continue
             base = "mh_" + re.sub(
                 r"\W", "_", key[0].rsplit(".", 1)[-1]) \
                 + "_" + key[1]
@@ -3987,7 +4304,7 @@ class Translator:
                 name = f"{base}_{i}"
                 i += 1
             used[name] = key
-            self.module_helpers[key]["emit"] = name
+            rec["emit"] = name
 
     def collect_module_consts(self):
         """REM-4 (mechanism D): module-level dict/set constants
@@ -5166,9 +5483,13 @@ class Translator:
         the call sites' own contexts: a discarded call (a bare
         statement) is None; a call returned from a body with a
         known signature, or assigned into a typed field, carries
-        that type; any other value-consuming use (an arithmetic
-        operand, an argument, a condition) is the dialect's int.
-        NONE_T when every site discards the value."""
+        that type; a call consumed by an unpack assignment
+        carries a Tuple of its elements' own downstream types,
+        and a call assigned into a typed local's field carries
+        the field's declared type (T2 placeholder completion);
+        any other value-consuming use (an arithmetic operand, an
+        argument, a condition) is the dialect's int. NONE_T when
+        every site discards the value."""
         parents = {}
         sites = []
         for node in bodies:
@@ -5198,17 +5519,177 @@ class Translator:
                                 and type_complete(r):
                             evidence = r
             elif isinstance(p, ast.Assign) \
-                    and len(p.targets) == 1 \
-                    and is_s_attr(p.targets[0]):
-                t = plan.field_types.get(p.targets[0].attr,
-                                         UNKNOWN)
-                if type_complete(t):
-                    evidence = t
+                    and len(p.targets) == 1:
+                tgt = p.targets[0]
+                if is_s_attr(tgt):
+                    t = plan.field_types.get(tgt.attr, UNKNOWN)
+                    if type_complete(t):
+                        evidence = t
+                elif isinstance(tgt, ast.Tuple):
+                    t = self._caller_unpack_evidence(
+                        plan, tgt, body, parents)
+                    if t is not None:
+                        evidence = t
+                elif isinstance(tgt, ast.Attribute):
+                    env = self._caller_local_env(plan, body)
+                    t = self._caller_local_field_type(
+                        plan, tgt, env)
+                    if t is not None and type_complete(t):
+                        evidence = t
             if evidence is not None:
                 break
         if evidence is not None:
             return evidence
         return INT if used_value else NONE_T
+
+    def _dc_field_type(self, dc_name, field):
+        """A dataclass field's refined declared type, from the
+        Inference registry; UNKNOWN when unregistered."""
+        if self.inf is None:
+            return UNKNOWN
+        return self.inf.dc_field_types.get(dc_name, {}).get(
+            field, UNKNOWN)
+
+    def _caller_dc_of(self, plan, env, expr):
+        """The dataclass name a value expression carries, per
+        the evidence env; None when not evidenced."""
+        t = self._caller_shallow_type(plan, env, expr)
+        if t[0] == "optional":
+            t = t[1]
+        return t[1] if t[0] == "dataclass" else None
+
+    def _caller_shallow_type(self, plan, env, expr):
+        """A value expression's type from declared/in-plan
+        evidence only (an s-field's or attribute's declared
+        type, a local's env type, a list subscript's element,
+        a call's harvested return). Else UNKNOWN - no guesses."""
+        if is_s_attr(expr):
+            return plan.field_types.get(expr.attr, UNKNOWN)
+        if isinstance(expr, ast.Name):
+            return env.get(expr.id, UNKNOWN)
+        if isinstance(expr, ast.Attribute):
+            dc = self._caller_dc_of(plan, env, expr.value)
+            if dc is None:
+                return UNKNOWN
+            return self._dc_field_type(dc, expr.attr)
+        if isinstance(expr, ast.Subscript):
+            t = self._caller_shallow_type(plan, env, expr.value)
+            if t[0] == "optional":
+                t = t[1]
+            return t[1] if t[0] == "list" else UNKNOWN
+        if isinstance(expr, ast.Call) and is_s_attr(expr.func):
+            for table in (plan.helper_sigs, plan.method_sigs):
+                if expr.func.attr in table:
+                    return Inference._sig_ret(
+                        table[expr.func.attr][1])
+            return UNKNOWN
+        return UNKNOWN
+
+    def _caller_local_env(self, plan, body):
+        """Name -> Type for one body's parameters (typed by
+        the enclosing function's harvested signature) and
+        simply assigned locals (typed by the value's shallow
+        evidence; two passes let assignment chains resolve)."""
+        env = {}
+        sig = None
+        for table in (plan.helper_sigs, plan.method_sigs):
+            for k, s in table.items():
+                if plan.info.closures.get(k) is body:
+                    sig = s
+                    break
+            if sig is not None:
+                break
+        if sig is not None and isinstance(body, ast.FunctionDef):
+            params = [a.arg for a in body.args.args]
+            if params and params[0] == "s":
+                params = params[1:]
+            for nm, t in zip(params, sig[0]):
+                env[nm] = t
+        assigns = [n for n in ast.walk(body)
+                   if isinstance(n, ast.Assign)
+                   and len(n.targets) == 1
+                   and isinstance(n.targets[0], ast.Name)]
+        for _ in range(2):
+            for node in assigns:
+                t = self._caller_shallow_type(plan, env,
+                                              node.value)
+                if t != UNKNOWN:
+                    env[node.targets[0].id] = t
+        return env
+
+    def _caller_local_field_type(self, plan, target, env):
+        """The declared type of a <local>.<field> assignment
+        target, via the receiver's evidenced dataclass; None
+        when the receiver's dataclass is unevidenced."""
+        dc = self._caller_dc_of(plan, env, target.value)
+        if dc is None:
+            return None
+        return self._dc_field_type(dc, target.attr)
+
+    def _caller_store_type(self, plan, target, env):
+        """The type a value stored into an assignment target
+        must carry (a field's declared type, a typed container
+        slot's element type); None when undeclared."""
+        if is_s_attr(target):
+            return plan.field_types.get(target.attr, UNKNOWN)
+        if isinstance(target, ast.Attribute):
+            return self._caller_local_field_type(plan, target,
+                                                 env)
+        if isinstance(target, ast.Subscript):
+            t = self._caller_shallow_type(plan, env, target.value)
+            if t[0] == "optional":
+                t = t[1]
+            return t[1] if t[0] == "list" else None
+        return None
+
+    def _caller_unpack_evidence(self, plan, target, body,
+                                parents):
+        """Tuple evidence for a call consumed by an unpack
+        assignment (a, b = s.port(...)): each element's type
+        from that name's own downstream uses in the same body -
+        a store into a typed field/slot carries the declared
+        type; a boolean-position use (an if/while/ternary test,
+        through and/or/not) is bool; else the dialect's int.
+        Conflicting declared types void the arm."""
+        elts = target.elts
+        if not elts or any(not isinstance(e, ast.Name)
+                           for e in elts):
+            return None
+        env = self._caller_local_env(plan, body)
+        out = []
+        for elt in elts:
+            declared = set()
+            bool_use = False
+            for n in ast.walk(body):
+                if not (isinstance(n, ast.Name) and n.id == elt.id
+                        and isinstance(n.ctx, ast.Load)):
+                    continue
+                p = parents.get(id(n))
+                cur = n
+                while isinstance(p, ast.BoolOp) or (
+                        isinstance(p, ast.UnaryOp)
+                        and isinstance(p.op, ast.Not)):
+                    cur = p
+                    p = parents.get(id(cur))
+                if isinstance(p, (ast.If, ast.While, ast.IfExp)) \
+                        and p.test is cur:
+                    bool_use = True
+                    continue
+                if isinstance(p, ast.Assign) and p.value is n \
+                        and len(p.targets) == 1:
+                    t = self._caller_store_type(
+                        plan, p.targets[0], env)
+                    if t is not None and type_complete(t):
+                        declared.add(t)
+            if len(declared) > 1:
+                return None
+            if declared:
+                out.append(next(iter(declared)))
+            elif bool_use:
+                out.append(BOOL)
+            else:
+                out.append(INT)
+        return ("tuple", tuple(out))
 
     def resolve_unwired_callers(self):
         """BL-3 (M7): a caller port the elaborated tree leaves
@@ -6560,6 +7041,12 @@ class Inference:
                                # new type and the Rewriter rewrites
                                # the body's None elements to the
                                # sentinel zero of the element type
+        self._no_evidence_defaults = []  # (plan, table, key, node,
+                               # arg index, param name) for params
+                               # _default_int_pass typed by the
+                               # no-evidence int fallback (S-B2
+                               # rider 3's raw material)
+        self._no_evidence_seen = set()  # (id(node), param name)
 
     # -- signature bookkeeping -------------------------------------------
 
@@ -6777,6 +7264,21 @@ class Inference:
             return duck
         return self._unify_into(cur, new)
 
+    def _declared_slot(self, table, key, i):
+        """COMPANION (link 4, T-ann): True when slot i of a
+        module helper's signature was seeded from the def's
+        parameter annotation at collection (rec
+        ["declared_params"]). A declared slot outranks harvest:
+        _record_args keeps the declaration and never merges
+        call-site evidence into it. Only module_sigs carries
+        collection-time declarations; every other table answers
+        False."""
+        if table is not self.tr.module_sigs:
+            return False
+        rec = self.tr.module_helpers.get(key)
+        return rec is not None \
+            and i in rec.get("declared_params", ())
+
     def _record_args(self, table, key, node, plan, locals_, arg_nodes,
                      kw_nodes=None):
         args, _ = self._sig(table, key, node)
@@ -6797,7 +7299,8 @@ class Inference:
         for i, a in enumerate(arg_nodes):
             if a is not None and i < len(args):
                 t = self.expr_type(a, plan, locals_)
-                args[i] = self._merge_arg(args[i], t)
+                if not self._declared_slot(table, key, i):
+                    args[i] = self._merge_arg(args[i], t)
                 # Reverse flow: passing s.<field> to a callable whose
                 # parameter type is (or becomes) known types the field.
                 if plan is not None and is_s_attr(a) \
@@ -7947,6 +8450,9 @@ class Inference:
                 cands.append((None, self.dc_sigs.setdefault(
                     dcname, {}), mname, node, dc, False, True))
         for key, rec in self.tr.module_helpers.items():
+            if "extern" in rec or "python_only" in rec:
+                continue  # S-C: no body for the duck-coverage
+                # check to read.
             cands.append((None, self.tr.module_sigs, key,
                           rec["node"], rec["info"], False, False))
         for plan, table, key, node, info, is_ifc, dc_style in cands:
@@ -8315,6 +8821,10 @@ class Inference:
         roundtrip test proves the field is really Optional."""
         if dcname not in self.tr.dataclasses or t == UNKNOWN:
             return
+        # S-B2 rider 2: write evidence naming a plain Enum lands
+        # as its value type, same fold as the declaration.
+        t = _fold_enum_field_type(
+            t, self.tr.dataclasses[dcname].module)
         if _has_duck(t):
             return  # per-call-site evidence; see _field_write
         tbl = self.dc_field_types.setdefault(
@@ -8367,6 +8877,7 @@ class Inference:
         self._fill_pass()
         self._check_lambda_sigs()
         self._check_duck_sigs()
+        self._check_no_evidence_bundle_stores()
         self._check_append_evidence()
         self._check_field_landings()
         self._tuple_return_pass()
@@ -8428,6 +8939,10 @@ class Inference:
                 for name, (kind, node) in plan.info.blocks.items():
                     self.process_body(plan, node, {}, None)
             for key, rec in self.tr.module_helpers.items():
+                if "extern" in rec or "python_only" in rec:
+                    continue  # S-C: declared forms have no
+                    # translatable body to process; their
+                    # signatures stand as seeded at collection.
                 self._cur_home = rec["info"]
                 self.process_body(None, rec["node"],
                                   self.tr.module_sigs, key)
@@ -9244,6 +9759,9 @@ class Inference:
                     "dc_name": None,
                     "label": f"helper {name} of {plan.key}"}
         for key, rec in self.tr.module_helpers.items():
+            if "extern" in rec or "python_only" in rec:
+                continue  # S-C: declared forms are not
+                # conversion candidates (no body semantics).
             out[id(rec["node"])] = {
                 "plan": None, "table": self.tr.module_sigs,
                 "key": key, "node": rec["node"],
@@ -9279,6 +9797,9 @@ class Inference:
             out.append((plan, None, None,
                         plan.info.construct_stmts, None, None))
         for key, rec in self.tr.module_helpers.items():
+            if "extern" in rec or "python_only" in rec:
+                continue  # S-C: declared forms carry no
+                # convertible body.
             out.append((None, None, rec, rec["node"].body,
                         id(rec["node"]), rec["node"]))
         for dcname, dc in self.tr.dataclasses.items():
@@ -10382,6 +10903,73 @@ class Inference:
             changed = True
         return changed
 
+    def _note_no_evidence_default(self, plan, table, key, node,
+                                  idx, pname):
+        sig = (id(node), pname)
+        if sig in self._no_evidence_seen:
+            return
+        self._no_evidence_seen.add(sig)
+        self._no_evidence_defaults.append(
+            (plan, table, key, node, idx, pname))
+
+    def _check_no_evidence_bundle_stores(self):
+        """S-B2 rider 3 (the (W) honesty guard): a callee parameter
+        whose type came from the no-evidence int default
+        (_default_int_pass) AND that is stored whole into a
+        None-seeded, attribute-read field of its component is the
+        fatal conjunction of the fromIQ fiction - generation
+        accepts the int, and Codon's realization is the first
+        check that rejects it ('int' object has no attribute
+        'inst'). The census (sb2_pricing.md) found exactly five
+        such sites tree-wide; this guard names any of them the
+        model has not given a typing source, at generation time
+        instead of at build time. Legitimate scalar defaults
+        (tid/idx/seqnum) never satisfy the conjunction: they are
+        not stored whole into None-seeded bundle fields. A
+        parameter later evidence types is skipped: the check
+        reads the final signature."""
+        if not self._no_evidence_defaults:
+            return
+        bodies_by_plan = {}
+        for plan, table, key, node in self._all_callables():
+            if plan is not None:
+                bodies_by_plan.setdefault(id(plan), []).append([node])
+        # The pending->state commit lives in an @update_ff block,
+        # which _all_callables does not enumerate; blocks are
+        # bodies of the plan for the conjunction's purposes.
+        for plan in self.tr.plans.values():
+            lst = bodies_by_plan.setdefault(id(plan), [])
+            for _bname, (_kind, bnode) in plan.info.blocks.items():
+                lst.append([bnode])
+        for plan, table, key, node, idx, pname in \
+                self._no_evidence_defaults:
+            if plan is None:
+                continue
+            args, _ = self._sig(table, key, node)
+            if idx >= len(args) or args[idx] != INT:
+                continue  # evidence typed it after all; no fiction
+            fields = _whole_param_stores([node], pname)
+            if not fields:
+                continue
+            bodies = bodies_by_plan.get(id(plan))
+            if bodies is None:
+                continue
+            bodies = bodies + [list(plan.info.construct_stmts)]
+            read = _bundle_slot_reads(bodies, fields, node, pname)
+            if not read:
+                continue
+            self.tr.diags.add_warning(
+                plan.info, node, str(key),
+                f"parameter {pname!r} of {key} has no typing "
+                f"source (int by the no-evidence default) and is "
+                f"stored whole into None-seeded field(s) "
+                f"{sorted(fields)} that are attribute-read "
+                f"downstream ({sorted(read)}): the field type is "
+                f"a fiction generation cannot see - give the slot "
+                f"a declared type at its seed (the typed-slot "
+                f"helper idiom) or type the parameter at the "
+                f"interface")
+
     def _default_int_pass(self):
         """Type an argument from its declared default when one
         exists (valid=True means bool, not int); what no evidence
@@ -10413,6 +11001,8 @@ class Inference:
                     args[i] = t
                 else:
                     args[i] = INT
+                    self._note_no_evidence_default(
+                        plan, table, key, node, i, full[fi].arg)
                 changed = True
         return changed
 
@@ -10467,6 +11057,9 @@ class Scanner:
                     self.inf.dc_sigs.get(dcname, {}).get(
                         mname, ([], NONE_T))[0], dcname)
         for key, rec in self.tr.module_helpers.items():
+            if "extern" in rec or "python_only" in rec:
+                continue  # S-C: no introspection to resolve
+                # in a declared form's body.
             add(None, rec["node"],
                 self.tr.module_sigs.get(key, ([], NONE_T))[0], None)
         for seedings in grouped.values():
@@ -10599,6 +11192,10 @@ class Scanner:
             for mname, node in dc.methods.items():
                 self.scan_dc_body(dc, node, f"method {dcname}.{mname}")
         for key, rec in self.tr.module_helpers.items():
+            if "extern" in rec or "python_only" in rec:
+                continue  # S-C: a declared form's body is not
+                # dialect code (a ctypes forwarder / a
+                # Python-land bridge call) and is not scanned.
             self.scan_module_body(
                 rec["info"], rec["node"],
                 f"module helper {key[0]}.{key[1]}")
@@ -12029,6 +12626,20 @@ class Rewriter(ast.NodeTransformer):
         if isinstance(node.func, ast.Name) \
                 and self.home is not None and self.inf is not None:
             obj = self.home.__dict__.get(node.func.id)
+            if obj is None and self.info is not None:
+                # COMPANION (link 8): a body inherited from a
+                # base class resolves its bare names where it
+                # was written - the base's module - not in the
+                # emitting subclass's own module namespace (the
+                # raw __dict__ above holds only the subclass's
+                # own names, so an inherited call to a
+                # base-module helper survived bare while its
+                # def carries the mh_ prefix). info.
+                # module_lookup walks the bases exactly so -
+                # the same resolution Inference.
+                # _module_helper_key already performs for
+                # typing; emission now agrees with it.
+                obj = self.info.module_lookup(node.func.id)
             key = self.inf.tr.module_func_key(obj, self.home)
             if key is not None \
                     and key in self.inf.tr.module_helpers:
@@ -12457,6 +13068,14 @@ class Rewriter(ast.NodeTransformer):
                                  or node.id
                                  not in self.plan.promoted):
                         obj = self.home.__dict__.get(node.id)
+                        if obj is None and self.info is not None:
+                            # COMPANION (link 8): the value-
+                            # position arm of the same
+                            # resolution - an inherited body's
+                            # bare helper name resolves through
+                            # the bases (see visit_Call).
+                            obj = self.info.module_lookup(
+                                node.id)
                         if obj is not None:
                             key = self.inf.tr.module_func_key(
                                 obj, self.home)
@@ -12859,7 +13478,8 @@ _FACTORY_BODY_KINDS = ("list", "dict", "dataclass", "tuple",
 
 
 class Emitter:
-    def __init__(self, tr, root_plan, inf=None):
+    def __init__(self, tr, root_plan, inf=None, fields_mode="interface"):
+        self.fields_mode = fields_mode
         self.tr = tr
         self.root = root_plan
         self.inf = inf if inf is not None else Inference(tr)
@@ -13049,11 +13669,19 @@ class Emitter:
 
     def emit_dataclass(self, dc):
         L = self.L
+        # S-A: python-only fields (the codon_cl_python_only
+        # metadata marker) are dropped from the generated class
+        # entirely - no declaration, no __init__ parameter, no
+        # assignment. Analysis-side consumers of dc.fields keep
+        # seeing the field (as UNKNOWN), so body treatment is
+        # unchanged; only the emitted form excludes it.
+        emit_fields = [(n, t, d) for n, t, d in dc.fields
+                       if n not in dc.python_only_fields]
         L.append(f"class {dc.name}:")
-        for name, t, _ in dc.fields:
+        for name, t, _ in emit_fields:
             L.append(f"    {name}: {codon_type(t)}")
         params = []
-        for name, t, dtext in dc.fields:
+        for name, t, dtext in emit_fields:
             d = dtext if dtext is not None else zero_value(t)
             if name in dc.factory_fields \
                     and t[0] in _FACTORY_BODY_KINDS:
@@ -13074,9 +13702,9 @@ class Emitter:
             else:
                 params.append(f"{name}: {codon_type(t)} = {d}")
         L.append(f"    def __init__(self, {', '.join(params)}):")
-        if not dc.fields:
+        if not emit_fields:
             L.append("        pass")
-        for name, t, dtext in dc.fields:
+        for name, t, dtext in emit_fields:
             if name in dc.factory_fields \
                     and t[0] in _FACTORY_BODY_KINDS:
                 d = dtext if dtext is not None else zero_value(t)
@@ -13169,6 +13797,29 @@ class Emitter:
     def emit_module_helper(self, key):
         rec = self.tr.module_helpers[key]
         node = rec["node"]
+        if "extern" in rec:
+            # S-C: an extern declaration emits as a Codon @C
+            # declaration under its C symbol, with the def's
+            # own annotations as the signature; the body (a
+            # Python-land ctypes forwarder) is dropped. The
+            # symbol is provided by libstatic_isa.so at link
+            # time (see the header's extern-link marker).
+            parts = []
+            for a in list(node.args.args) \
+                    + list(node.args.kwonlyargs):
+                if a.annotation is not None:
+                    parts.append(
+                        f"{a.arg}: {ast.unparse(a.annotation)}")
+                else:
+                    parts.append(a.arg)
+            ret_ann = f" -> {ast.unparse(node.returns)}" \
+                if node.returns is not None else ""
+            self.L.append("@C")
+            self.L.append(f"def {rec['extern']}("
+                          f"{', '.join(parts)}){ret_ann}:")
+            self.L.append("    pass")
+            self.L.append("")
+            return
         sig = self.tr.module_sigs.get(key)
         argnodes = list(node.args.args) + list(node.args.kwonlyargs)
         defaults = [None] * (len(node.args.args)
@@ -13190,6 +13841,16 @@ class Emitter:
         ret_ann = _ret_ann(ret)
         self.L.append(f"def {rec['emit']}({', '.join(parts)})"
                       f"{ret_ann}:")
+        if "python_only" in rec:
+            # S-C: a python-only def emits as a stub returning
+            # the zero value of its declared return - its
+            # compiled-land value by construction (the
+            # pyisa-presence probe is False, the pyisa
+            # fallback is unservable). Its Python body (a
+            # bridge call) is dropped.
+            self.L.append(f"    return {zero_value(ret)}")
+            self.L.append("")
+            return
         body = [copy.deepcopy(b) for b in node.body]
         rw = Rewriter(None, dc_info=rec["info"], inf=self.inf,
                       home=rec["info"].module)
@@ -14429,6 +15090,13 @@ class Emitter:
                  f"{root.cls_name} - do not edit.")
         L.append("# Interpretation part only (DESIGN.md Grill 1b): "
                  "state, blocks, methods, schedules, tick.")
+        if any("extern" in r
+               for r in tr.module_helpers.values()):
+            # S-C: this engine carries sb_* extern declarations
+            # (Codon @C) whose symbols libstatic_isa.so
+            # provides; build harnesses key on this marker to
+            # add the library to the link (run_builds does).
+            L.append("# codon_cl: extern-link libstatic_isa.so")
         L.append("")
         # REM-4 (mechanism D): materialized module dict/set
         # constants are defined before every consumer (dataclass
@@ -14601,6 +15269,10 @@ class Emitter:
                 # as a KeyError crashing emit().
                 raise UnresolvedDataclass(dc_name, prefix)
             for fname, ft, _ in dc.fields:
+                if fname in dc.python_only_fields:
+                    # S-A: python-only fields have no compiled
+                    # slot, hence no field-table leaf.
+                    continue
                 emit_typed(ft, f"{base_expr}.{fname}",
                            f"{prefix}.{fname}", guards)
 
@@ -14683,7 +15355,7 @@ class Emitter:
                     emit_typed(et, f"{path}[{i}]", f"{name}[{i}]",
                                guards)
 
-        def walk_plan(plan, base_expr, prefix, instance):
+        def walk_plan(plan, base_expr, prefix, instance, top=False):
             declared = set()
             for fname, _ in plan.info.fields:
                 if fname in plan.dropped_fields \
@@ -14694,6 +15366,9 @@ class Emitter:
                         or fname in plan.backref_fields \
                         or fname in plan.backref_tuples \
                         or fname in plan.callback_fields:
+                    continue
+                if top and self.fields_mode == "interface" \
+                        and fname not in plan.info.port_fields:
                     continue
                 declared.add(fname)
                 t = plan.field_types[fname]
@@ -14708,6 +15383,9 @@ class Emitter:
                 else:
                     emit_typed(t, expr, nm)
             for pname, t in plan.promoted.items():
+                if top and self.fields_mode == "interface" \
+                        and pname not in plan.info.port_fields:
+                    continue
                 if pname in declared:
                     # BL-2 (M2): the declared walk above already
                     # emitted this slot's leaves.
@@ -14715,6 +15393,8 @@ class Emitter:
                     continue
                 emit_typed(t, f"{base_expr}.{pname}",
                            f"{prefix}{pname}" if prefix else pname)
+            if top and self.fields_mode == "interface":
+                return
             for attr, sub in plan.sub_plans.items():
                 sub_inst = getattr(instance, attr, None) \
                     if instance is not None else None
@@ -14722,7 +15402,7 @@ class Emitter:
                           f"{prefix}{attr}." if prefix else f"{attr}.",
                           sub_inst)
 
-        walk_plan(self.root, "INSTS[h]", "", self.root.instance)
+        walk_plan(self.root, "INSTS[h]", "", self.root.instance, True)
         for i, leaf in enumerate(leaves):
             leaf["fid"] = i
         return leaves
@@ -15421,6 +16101,8 @@ def main():
                     help="name=value elaboration parameter")
     ap.add_argument("--out", default="gen_engine.codon")
     ap.add_argument("--fields", default="fields.json")
+    ap.add_argument("--fields-mode", default="interface",
+                    choices=["interface", "all"])
     ap.add_argument("--report", default="gen_report.txt")
     ap.add_argument("--map", dest="map", default="gen_engine.map.json")
     a = ap.parse_args()
@@ -15476,7 +16158,7 @@ def main():
               f"see {a.report}")
         return 2
 
-    em = Emitter(tr, root_plan, inf)
+    em = Emitter(tr, root_plan, inf, fields_mode=a.fields_mode)
     try:
         src = em.emit()
     except UnresolvedDataclass as e:
@@ -15526,6 +16208,7 @@ def main():
         json.dump(em.line_map, f, indent=2)
     meta = {
         "class": cls.__name__,
+        "fields_mode": a.fields_mode,
         "params": params,
         "fields": [{"fid": lf["fid"], "name": lf["name"],
                     "type": lf["type"], "words": 1}
