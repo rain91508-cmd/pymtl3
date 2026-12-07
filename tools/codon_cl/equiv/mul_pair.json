@@ -1,0 +1,1 @@
+{"extractor":"gen_engine","model":{"class":"SeqMulCL","dir":".","module":"mul_cl","params":{"nbits":8}},"pair":"SeqMulCL vs mul_ref.c","reference":{"entry":"mul_txn","llvm_ir":"mul_ref.ll","source":"mul_ref.c"},"transaction":{"call":"push","done_interface":"result","inputs":[{"name":"a","width":64},{"name":"b","width":64}],"n_cycles":11,"outputs":["product"]}}

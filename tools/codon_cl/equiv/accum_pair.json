@@ -1,0 +1,1 @@
+{"extractor":"gen_engine","model":{"class":"PulseAccumCL","dir":"../demo","module":"accum_cl","params":{"nbits":8}},"pair":"demo PulseAccumCL vs accum_ref.c","reference":{"entry":"accum_txn","llvm_ir":"accum_ref.ll","source":"accum_ref.c"},"transaction":{"call":"push","done_interface":"result","inputs":[{"name":"val","width":64}],"n_cycles":2,"outputs":["total","count"]}}
