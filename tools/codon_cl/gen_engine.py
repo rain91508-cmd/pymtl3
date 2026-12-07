@@ -2383,6 +2383,13 @@ class ModelInfo:
         self.interfaces = {}    # ifc -> (method_ref, rdy_ref, stmt)
         self.caller_ports = {}  # name -> stmt
         self.connections = {}   # caller -> (sub_attr, callee_name)
+        self.port_wirings = []  # (target chain, value chain, stmt):
+                                # //= statements whose target is a
+                                # SUBcomponent's port (parent-declared
+                                # wiring, B4) - recorded raw; the
+                                # Translator's resolve_wired_callers
+                                # decides which are caller-port
+                                # wirings and where they land
         self.ifc_array_decls = {}  # name -> raw interface-array decl
         self.callee_array_decls = {}  # name -> raw callee-array decl
         self.component_list_decls = {}  # name -> raw component-list
@@ -3147,6 +3154,18 @@ class ModelInfo:
                 and stmt.value.value.value.id == "s":
             self.connections[stmt.target.attr] = (
                 stmt.value.value.attr, stmt.value.attr)
+            return
+        if isinstance(stmt.op, ast.FloorDiv):
+            tchain = _s_chain(stmt.target)
+            vchain = _s_chain(stmt.value)
+            if tchain is not None and vchain is not None \
+                    and len(tchain) >= 2 and len(vchain) >= 1:
+                # B4: a wiring declared on a descendant's port -
+                # s.<sub...>.<port> //= s.<...>. Recorded raw
+                # (signals and interface-array elements also
+                # match the shape); resolution in the Translator
+                # keeps only caller-port targets it can land.
+                self.port_wirings.append((tchain, vchain, stmt))
 
     def module_names(self):
         """Names visible to this class's bodies: its own module's
@@ -3307,6 +3326,136 @@ class ModelInfo:
 # Dataclass analysis
 # ----------------------------------------------------------------------
 
+def _fstring_escape(text, delim):
+    """Escape literal f-string text for hand emission under the
+    chosen delimiter: backslashes, braces (doubled), the
+    delimiter itself, and control characters."""
+    out = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "{":
+            out.append("{{")
+        elif ch == "}":
+            out.append("}}")
+        elif delim is not None and ch == delim:
+            out.append("\\" + delim)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append("\\x%02x" % ord(ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _fstring_spec_text(spec, delim):
+    """The body of a FormattedValue's format spec (itself a
+    JoinedStr): literal parts escaped as f-string text, nested
+    formatted values emitted recursively."""
+    out = []
+    for p in spec.values:
+        if isinstance(p, ast.Constant):
+            out.append(_fstring_escape(str(p.value), delim))
+        elif isinstance(p, ast.FormattedValue):
+            out.append(_fstring_value_text(p, delim))
+    return "".join(out)
+
+
+def _fstring_value_text(p, delim):
+    s = "{" + ast.unparse(p.value)
+    if p.conversion and p.conversion != -1:
+        s += "!" + chr(p.conversion)
+    if p.format_spec is not None:
+        s += ":" + _fstring_spec_text(p.format_spec, delim)
+    return s + "}"
+
+
+def _emit_fstring(node):
+    """Hand-emit one JoinedStr with a delimiter Codon's
+    pre-PEP-701 f-string grammar accepts: '"' when any literal
+    part or formatted expression carries a single quote, else
+    '\''. None when a formatted expression contains the chosen
+    delimiter itself (no safe hand emission; the in-tree
+    census has no such case)."""
+    needs_dq = False
+    for p in ast.walk(node):
+        if isinstance(p, ast.Constant) and "'" in str(p.value):
+            needs_dq = True
+        elif isinstance(p, ast.FormattedValue) \
+                and "'" in ast.unparse(p.value):
+            needs_dq = True
+    delim = '"' if needs_dq else "'"
+    for p in ast.walk(node):
+        if isinstance(p, ast.FormattedValue) \
+                and delim in ast.unparse(p.value):
+            return None
+    out = ["f", delim]
+    for p in node.values:
+        if isinstance(p, ast.Constant):
+            out.append(_fstring_escape(str(p.value), delim))
+        elif isinstance(p, ast.FormattedValue):
+            out.append(_fstring_value_text(p, delim))
+    out.append(delim)
+    return "".join(out)
+
+
+def _fstring_unsafe(node):
+    """A JoinedStr is unsafe (B1) when CPython 3.12's unparser
+    keeps the '\'' delimiter while some formatted expression's
+    unparsed form contains a single quote (a subscript key or a
+    string literal): the result is a PEP-701 f-string, legal
+    Python >= 3.12 and a syntax error to Codon, whose f-string
+    grammar is pre-PEP-701. When a literal part carries a
+    single quote the unparser already switches to '"' and the
+    text is Codon-legal, so the check reads the delimiter the
+    unparser actually chose."""
+    u = ast.unparse(node)
+    if not (u.startswith("f'") or u.startswith("F'")):
+        return False
+    return any(
+        isinstance(p, ast.FormattedValue)
+        and "'" in ast.unparse(p.value)
+        for p in ast.walk(node))
+
+
+def _unparse_stmt(st):
+    """Unparse one emitted body statement. A statement carrying
+    an unsafe JoinedStr (B1) goes through a placeholder splice:
+    each unsafe f-string is replaced by a unique placeholder
+    name before unparse and the hand-emitted f-string is
+    spliced back into the unparsed text, so every other part
+    of the statement is byte-identical to plain unparse.
+    Statements without an unsafe f-string return plain
+    ast.unparse unchanged."""
+    if not any(isinstance(n, ast.JoinedStr) and _fstring_unsafe(n)
+               for n in ast.walk(st)):
+        return ast.unparse(st)
+    repl = {}
+
+    class _Sub(ast.NodeTransformer):
+        def visit_JoinedStr(self, node):
+            if _fstring_unsafe(node):
+                text = _emit_fstring(node)
+                if text is not None:
+                    key = f"__codon_fstr_{len(repl)}__"
+                    repl[key] = text
+                    return ast.Name(id=key, ctx=ast.Load())
+            return self.generic_visit(node)
+
+    st = _Sub().visit(copy.deepcopy(st))
+    if not repl:
+        return ast.unparse(st)
+    text = ast.unparse(st)
+    for k, v in repl.items():
+        text = text.replace(k, v)
+    return text
+
+
 def _unquote_fwd(text):
     """A quoted forward reference in INNER position: the
     string's content is the annotation it names. ast.unparse
@@ -3367,7 +3516,8 @@ def annotation_type(text):
             _unquote_fwd(text[len("Optional["):-1]))
         return ("optional", inner) if inner != UNKNOWN else UNKNOWN
     if text.startswith("List[") and text.endswith("]"):
-        inner = annotation_type(text[len("List["):-1])
+        inner = annotation_type(
+            _unquote_fwd(text[len("List["):-1]))
         return ("list", inner) if inner != UNKNOWN else UNKNOWN
     if text.startswith("Tuple[") and text.endswith("]"):
         inner = text[len("Tuple["):-1]
@@ -3405,6 +3555,30 @@ def annotation_type(text):
     if text.replace("_", "").isalnum():
         return ("dataclass", text)
     return UNKNOWN
+
+
+def _resolve_whole_quoted(text, module):
+    """B10: a WHOLE annotation that is a quoted name (a genuine
+    forward reference - the class is defined later in the same
+    module) classifies as the dataclass it names, but only when
+    the name, read in the defining module's own namespace,
+    resolves to a dataclass class. A quoted name resolving to
+    anything else (an Enum - the FUOperandReq uop_type
+    precedent, a scalar, an unknown name) keeps the baseline
+    UNKNOWN: those fields are typed by producer evidence, and
+    declaring them from the name alone would anchor them
+    wrong. Returns the Type or None."""
+    if module is None:
+        return None
+    inner = _unquote_fwd(text)
+    if inner == text.strip():
+        return None
+    if not inner.replace("_", "").isalnum():
+        return None
+    obj = module.__dict__.get(inner)
+    if isinstance(obj, type) and dc_mod.is_dataclass(obj):
+        return ("dataclass", inner)
+    return None
 
 
 def _enum_scalar_type(obj):
@@ -3483,7 +3657,14 @@ class DataclassInfo:
             if isinstance(stmt, ast.AnnAssign) \
                     and isinstance(stmt.target, ast.Name):
                 name = stmt.target.id
-                t = annotation_type(ast.unparse(stmt.annotation))
+                ann_text = ast.unparse(stmt.annotation)
+                t = annotation_type(ann_text)
+                if t == UNKNOWN:
+                    # B10: a whole-quoted forward reference to a
+                    # dataclass resolves in the defining module's
+                    # namespace; anything else stays UNKNOWN.
+                    t = _resolve_whole_quoted(
+                        ann_text, self.module) or UNKNOWN
                 t = _fold_enum_field_type(t, self.module)
                 dnode = stmt.value if stmt.value is not None \
                     else defaults.get(name)
@@ -3672,6 +3853,12 @@ class Plan:
                                       # value arrives through the
                                       # _init_state argument instead
         self.locked = set()           # fields whose type came from a value
+        self.decl_locked = set()      # fields whose type came from a
+                                      # construct-local factory helper's
+                                      # annotated return (B7 T-b): the
+                                      # declaration outranks append
+                                      # evidence, as it outranks the
+                                      # elaborated value at plan build
         self.dropped_fields = set()   # fields bound to gentime params
         self.promoted = {}            # captured local name -> Type
         self.sub_plans = {}           # attr -> Plan
@@ -3767,6 +3954,20 @@ class Plan:
                                       # unwired in this tree; the
                                       # Emitter gives each a
                                       # placeholder (BL-3, M7)
+        self.wired_callers = {}       # caller port -> ([arg
+                                      # Types], ret Type): ports a
+                                      # PARENT (or higher ancestor)
+                                      # wires in this tree; the
+                                      # Emitter gives each a proxy
+                                      # the declaring plan's
+                                      # _init_state binds (B4)
+        self.port_binding_stmts = {}  # id(//= stmt) -> (owner
+                                      # plan, lhs chain, port, rhs
+                                      # chain, callee, has_rdy):
+                                      # parent-declared caller
+                                      # wirings THIS plan declares,
+                                      # resolved by
+                                      # resolve_wired_callers (B4)
 
     def all_bodies(self):
         """(context, FunctionDef) for blocks, methods, helpers."""
@@ -3800,6 +4001,10 @@ class Translator:
         self.diags = Diagnostics()
         self.infos = {}               # cls_name -> ModelInfo
         self.plans = {}               # key -> Plan
+        self._wired_bindings = {}     # id(owner plan) -> set of
+                                      # caller-port names a resolved
+                                      # parent-declared wiring binds
+                                      # (B4, resolve_wired_callers)
         self.dataclasses = {}         # name -> DataclassInfo
         self.dc_classes = {}          # name -> class obj
         self.module_helpers = {}      # (module, fn) -> {node, info,
@@ -3931,6 +4136,53 @@ class Translator:
             return None
         self._caps_type_cache[t] = caps
         return caps
+
+    def _caps_for_param(self, plan, node, name, t):
+        """Cap tree for one interface-method argument. Lists
+        carried inside a dataclass prove their capacity from
+        the dataclass's default instance (_caps_for_type); a
+        BARE list parameter has no default instance, and
+        _caps_for_type leaves it unproven. Its capacity is
+        proven instead from the method body's own storage
+        anchor (B8): an element-wise write of the parameter
+        into an s.<field> whose declared type equals the
+        parameter's type - the field's elaborated length in
+        this generation is the capacity, the same ground
+        truth the dataclass doctrine reads from a default
+        instance. No anchor, or anchors that disagree, leaves
+        the parameter unproven and the export audit's refusal
+        stands. The case that priced this: Commit's
+        interrupt_in(pending: List[bool]) - the body stores
+        pending[_tid] into _pending_interrupt[_tid], whose
+        elaborated length is the generation's MaxThreads."""
+        caps = self._caps_for_type(t)
+        if caps is not None or t[0] != "list" \
+                or plan is None or node is None \
+                or plan.instance is None:
+            return caps
+        anchors = set()
+        for n in ast.walk(node):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                    and isinstance(n.targets[0], ast.Subscript) \
+                    and is_s_attr(n.targets[0].value):
+                fld = n.targets[0].value.attr
+                if plan.field_types.get(fld) != t:
+                    continue
+                for m in ast.walk(n.value):
+                    if isinstance(m, ast.Subscript) \
+                            and isinstance(m.value, ast.Name) \
+                            and m.value.id == name:
+                        anchors.add(fld)
+        found = {}
+        for fld in sorted(anchors):
+            val = getattr(plan.instance, fld, None)
+            if isinstance(val, list) and len(val) > 0:
+                c = self._list_caps(t, val, frozenset())
+                if c is not None and c is not self._UNPROVABLE:
+                    found[repr(c)] = c
+        if len(found) == 1:
+            return next(iter(found.values()))
+        return None
 
     def _dc_list_caps(self, dcname, _seen=frozenset()):
         if dcname in self._caps_cache:
@@ -4799,6 +5051,7 @@ class Translator:
                         info.closures[val.func.id])
                 if decl is not None:
                     t = decl
+                    plan.decl_locked.add(name)
                 plan.field_types[name] = t
                 if t not in (UNKNOWN, NONE_T):
                     plan.locked.add(name)
@@ -5691,6 +5944,66 @@ class Translator:
                 out.append(INT)
         return ("tuple", tuple(out))
 
+    def _caller_declared_type(self, plan, name):
+        """B9a: the return type a caller port DECLARES, read
+        from its CallerIfcCL statement's Type= keyword - a
+        declaration outranks call-site evidence (the T-ann /
+        REM-3 discipline: resolve_unwired_callers built the
+        placeholder's signature from evidence alone and never
+        consulted the declaration, so a port declared
+        Type=<dataclass> whose result is consumed by attribute
+        reads got the int default). Type= naming a registered
+        dataclass - or a complete annotation over registered
+        dataclasses, the B9b List[...] form - is the
+        placeholder's return type. Type=None, an absent Type=,
+        an incomplete annotation, or a dataclass name this
+        tree never materializes leaves the evidence path in
+        charge (None here)."""
+        stmt = plan.info.caller_ports.get(name)
+        if stmt is None:
+            return None
+        call = None
+        for n in ast.walk(stmt):
+            if isinstance(n, ast.Call) \
+                    and isinstance(n.func, ast.Name) \
+                    and n.func.id == "CallerIfcCL":
+                call = n
+                break
+        if call is None:
+            return None
+        kw = {k.arg: k.value for k in call.keywords}
+        tnode = kw.get("Type")
+        if tnode is None:
+            return None
+        if isinstance(tnode, ast.Constant) and tnode.value is None:
+            return None
+        t = annotation_type(ast.unparse(tnode))
+        if not type_complete(t):
+            return None
+        # Every dataclass the annotation names must be one
+        # this tree can materialize: register from the port's
+        # home module (the namespace the declaration was
+        # written in), then require the registry to carry it.
+        self._register_type_class(t, plan.info.module)
+        names = set()
+
+        def collect(tt):
+            if tt[0] == "dataclass":
+                names.add(tt[1])
+            elif tt[0] in ("list", "optional"):
+                collect(tt[1])
+            elif tt[0] == "dict":
+                collect(tt[1])
+                collect(tt[2])
+            elif tt[0] == "tuple":
+                for e in tt[1]:
+                    collect(e)
+
+        collect(t)
+        if any(nm not in self.dataclasses for nm in names):
+            return None
+        return t
+
     def resolve_unwired_callers(self):
         """BL-3 (M7): a caller port the elaborated tree leaves
         unwired is dropped from the class mirror today while
@@ -5743,8 +6056,10 @@ class Translator:
             for name in unwired:
                 cargs, _r = plan.caller_sigs.get(name,
                                                  ([], NONE_T))
-                ret = self._caller_ret_evidence(plan, name,
-                                                bodies)
+                ret = self._caller_declared_type(plan, name)
+                if ret is None:
+                    ret = self._caller_ret_evidence(plan, name,
+                                                    bodies)
                 plan.unwired_callers[name] = (cargs, ret)
             names = ", ".join(sorted(unwired))
             self.diags.add_warning(
@@ -5760,6 +6075,242 @@ class Translator:
                 f"generated engine could not build. Wire the "
                 f"port(s) in a parent to give them real "
                 f"targets.")
+
+    # -- wired caller ports (B4) ---------------------------------------
+    #
+    # A caller port wired by a PARENT (s.<sub>.<port> //=
+    # s.<other>.<callee> in the parent's construct - the model's
+    # normal wiring style) was recorded nowhere the owner's plan
+    # could see: the owner got no port object at all, so the
+    # body's call, its .rdy() call and its .rdy.method wired-test
+    # all emitted verbatim against a missing attribute and the
+    # engine could not build (generation stayed silent - the
+    # elaborated-instance test in resolve_unwired_callers saw the
+    # port as wired and skipped it). The fix is (T-b) proxy
+    # materialization: the owner carries one port object for the
+    # port (the BL-3 placeholder's shape plus a target slot);
+    # the DECLARING plan's _init_state binds the slot to the
+    # ultimate callee's bound method at the //= statement, so
+    # the call, the rdy() call and the wired-test all land
+    # verbatim. PyMTL3 method nets resolve transitively, so a
+    # value chain that lands on another caller port is chased
+    # through that port's own wiring to the ultimate callee
+    # (probe-verified against the fork: pass-through and
+    # owner-forwarded chains read the callee's method/rdy
+    # exactly). A wiring whose chase leaves the declaring plan's
+    # subtree, or that no recorded statement declares, is left
+    # exactly as before (no object) - never a guessed target.
+
+    def _resolve_port_chain(self, plan, chain):
+        """Resolve an s-chain written in plan's construct whose
+        last element must be a caller port: walk subcomponent
+        hops, splicing alias chains as _resolve_chain_ifc does.
+        Returns (owner plan, resolved sub chain from plan, port
+        name) or None."""
+        cur = plan
+        hops = list(chain)
+        resolved = []
+        i = 0
+        guard = 0
+        while i < len(hops):
+            guard += 1
+            if guard > 64:
+                return None
+            hop = hops[i]
+            if hop in cur.aliases:
+                hops = hops[:i] + list(cur.aliases[hop]) \
+                    + hops[i + 1:]
+                continue
+            if i == len(hops) - 1:
+                if hop in cur.info.caller_ports:
+                    return (cur, tuple(resolved), hop)
+                return None
+            sub = cur.sub_plans.get(hop)
+            if sub is None:
+                return None
+            resolved.append(hop)
+            cur = sub
+            i += 1
+        return None
+
+    def _resolve_value_chain(self, plan, chain, depth=0):
+        """Resolve an s-chain written in plan's construct to the
+        ultimate callee it names: the chain bottoms out at a
+        callee interface, or at a caller port whose own wiring
+        is chased (see _chase_caller_port). Returns (holder
+        plan, resolved sub chain from plan, callee name,
+        has_rdy) or None."""
+        if len(chain) == 1:
+            name = chain[0]
+            if name in plan.info.interfaces:
+                return (plan, (), name,
+                        plan.info.interfaces[name][1] is not None)
+            return None
+        cur = plan
+        hops = list(chain)
+        resolved = []
+        i = 0
+        guard = 0
+        while i < len(hops):
+            guard += 1
+            if guard > 64:
+                return None
+            hop = hops[i]
+            if hop in cur.aliases:
+                hops = hops[:i] + list(cur.aliases[hop]) \
+                    + hops[i + 1:]
+                continue
+            if i == len(hops) - 1:
+                if hop in cur.info.interfaces:
+                    return (cur, tuple(resolved), hop,
+                            cur.info.interfaces[hop][1] is not None)
+                if hop in cur.info.caller_ports:
+                    return self._chase_caller_port(
+                        plan, tuple(resolved), cur, hop, depth)
+                return None
+            sub = cur.sub_plans.get(hop)
+            if sub is None:
+                return None
+            resolved.append(hop)
+            cur = sub
+            i += 1
+        return None
+
+    def _chase_caller_port(self, root_plan, prefix, holder, name,
+                           depth):
+        """The ultimate callee behind the caller port `name` of
+        plan `holder`, reached from root_plan by the resolved
+        sub chain `prefix`. The port's own wiring is either its
+        owner's declared connection (the IEW shape: the owner
+        forwards its port to its own subcomponent's callee) or
+        a parent-declared wiring some plan in root_plan's
+        subtree (root_plan itself included) declares for it.
+        Returns the _resolve_value_chain tuple, re-rooted at
+        root_plan, or None when the chase would leave
+        root_plan's subtree (an uncle branch a downward chain
+        cannot name)."""
+        if depth > 8:
+            return None
+        if name in holder.info.connections:
+            sub_attr, callee = holder.info.connections[name]
+            sub = holder.sub_plans.get(sub_attr)
+            if sub is not None and callee in sub.info.interfaces:
+                return (sub, prefix + (sub_attr,), callee,
+                        sub.info.interfaces[callee][1] is not None)
+            return None
+        found = self._find_declared_wiring(holder, name)
+        if found is None:
+            return None
+        dplan, dvchain = found
+        if dplan is root_plan:
+            return self._resolve_value_chain(root_plan, dvchain,
+                                             depth + 1)
+        rel = self._chain_to_descendant(root_plan, dplan)
+        if rel is None:
+            return None
+        val = self._resolve_value_chain(dplan, dvchain, depth + 1)
+        if val is None:
+            return None
+        hplan, hchain, callee, has_rdy = val
+        return (hplan, rel + hchain, callee, has_rdy)
+
+    def _find_declared_wiring(self, owner, name):
+        """(declaring plan, value chain) of a recorded
+        parent-declared wiring whose target resolves to the
+        caller port (owner, name), or None. First match wins -
+        the S3 plan-sharing caveat applies as it does to
+        backrefs: plans are shared by class key, so the wiring
+        is a property of the owner's class in this tree."""
+        for dplan in self.plans.values():
+            for tchain, vchain, _stmt in dplan.info.port_wirings:
+                tgt = self._resolve_port_chain(dplan, tchain)
+                if tgt is not None and tgt[0] is owner \
+                        and tgt[2] == name:
+                    return (dplan, vchain)
+        return None
+
+    def _chain_to_descendant(self, plan, target):
+        """The sub-attr chain from plan down to the descendant
+        plan `target` (identity), or None. Depth-first, first
+        match - the chain is structural (the shared class's
+        shape), as with backref wiring."""
+        if plan is target:
+            return ()
+        for attr, sub in plan.sub_plans.items():
+            rel = self._chain_to_descendant(sub, target)
+            if rel is not None:
+                return (attr,) + rel
+        return None
+
+    def resolve_wired_callers(self):
+        """B4: give every ancestor-wired caller port a proxy.
+        Phase 1 resolves each plan's recorded parent-declared
+        wirings (top-level construct statements only - a nested
+        wiring keeps today's behaviour exactly) to a binding
+        the declaring plan's _init_state emits. Phase 2 marks
+        the ports: a caller port the bodies use, that this
+        tree's elaborated instance shows wired (the
+        resolve_unwired_callers test), that no own-construct
+        connection or alias covers, and that a resolved binding
+        names, carries a proxy with the same signature the
+        unwired placeholder would have harvested."""
+        for plan in self.plans.values():
+            info = plan.info
+            if not info.port_wirings:
+                continue
+            top = {id(s) for s in info.construct_stmts}
+            for tchain, vchain, stmt in info.port_wirings:
+                if id(stmt) not in top:
+                    continue
+                tgt = self._resolve_port_chain(plan, tchain)
+                if tgt is None:
+                    continue
+                owner, lhs_chain, port = tgt
+                val = self._resolve_value_chain(plan, vchain)
+                if val is None:
+                    continue
+                _holder, rhs_chain, callee, has_rdy = val
+                plan.port_binding_stmts[id(stmt)] = (
+                    owner, lhs_chain, port, rhs_chain, callee,
+                    has_rdy)
+                self._wired_bindings.setdefault(id(owner),
+                                                set()).add(port)
+        for plan in self.plans.values():
+            info = plan.info
+            if not info.caller_ports:
+                continue
+            bound = self._wired_bindings.get(id(plan), set())
+            if not bound:
+                continue
+            used = self._caller_port_uses(plan)
+            bodies = None
+            for name in info.caller_ports:
+                if name not in bound or name not in used:
+                    continue
+                if name in info.connections \
+                        or name in plan.aliases \
+                        or name in plan.unwired_callers:
+                    continue
+                inst = plan.instance
+                wired = False
+                if inst is not None:
+                    port = getattr(inst, name, None)
+                    if port is not None:
+                        m = getattr(getattr(port, "method", None),
+                                    "method", None)
+                        wired = m is not None
+                if not wired:
+                    continue
+                if bodies is None:
+                    bodies = [node for _ctx, node
+                              in plan.all_bodies()]
+                cargs, _r = plan.caller_sigs.get(name,
+                                                 ([], NONE_T))
+                ret = self._caller_declared_type(plan, name)
+                if ret is None:
+                    ret = self._caller_ret_evidence(plan, name,
+                                                    bodies)
+                plan.wired_callers[name] = (cargs, ret)
 
     # -- interface arrays (M3) ------------------------------------------
 
@@ -7047,6 +7598,7 @@ class Inference:
                                # no-evidence int fallback (S-B2
                                # rider 3's raw material)
         self._no_evidence_seen = set()  # (id(node), param name)
+        self._declared_def_slots = {}  # (id(table), key) -> {slot}
 
     # -- signature bookkeeping -------------------------------------------
 
@@ -7138,6 +7690,35 @@ class Inference:
             self.changed = True
             if isinstance(node, ast.Lambda):
                 self._seed_lambda_args(table[key][0], node)
+            elif isinstance(node, ast.FunctionDef):
+                # B8/B14 (the T-ann precedent extended to
+                # construct-local defs): a def's parameter
+                # annotations are declarations, exactly as the
+                # COMPANION link-4 arm treats a module helper's.
+                # A parameter whose annotation parses to a
+                # complete type is seeded with it and the slot is
+                # recorded declared, so _record_args never merges
+                # call-site evidence into it. The cases that
+                # priced this: _interrupt_in_method's pending
+                # (List[bool] declared; no in-tree caller, so
+                # harvest defaulted the parameter to int while
+                # the body subscripted it) and
+                # _assemble_resolve's _divert_sink
+                # (Optional[List[BranchResolve]] declared; the
+                # append evidence alone typed it List[int]).
+                args = table[key][0]
+                off = len(node.args.args) - nargs
+                declared = set()
+                for i, a in enumerate(node.args.args[off:]):
+                    if i >= len(args) or a.annotation is None:
+                        continue
+                    t = annotation_type(ast.unparse(a.annotation))
+                    if type_complete(t):
+                        args[i] = t
+                        declared.add(i)
+                if declared:
+                    self._declared_def_slots[(id(table), key)] \
+                        = declared
         args, ret = table[key]
         if ret == NONE_T and getattr(node, "returns", None) is not None:
             t = annotation_type(ast.unparse(node.returns))
@@ -7273,11 +7854,13 @@ class Inference:
         call-site evidence into it. Only module_sigs carries
         collection-time declarations; every other table answers
         False."""
-        if table is not self.tr.module_sigs:
-            return False
-        rec = self.tr.module_helpers.get(key)
-        return rec is not None \
-            and i in rec.get("declared_params", ())
+        if table is self.tr.module_sigs:
+            rec = self.tr.module_helpers.get(key)
+            return rec is not None \
+                and i in rec.get("declared_params", ())
+        # B8/B14: construct-local defs carry their declarations
+        # in _sig's seed store (see _sig).
+        return i in self._declared_def_slots.get((id(table), key), ())
 
     def _record_args(self, table, key, node, plan, locals_, arg_nodes,
                      kw_nodes=None):
@@ -7306,6 +7889,27 @@ class Inference:
                 if plan is not None and is_s_attr(a) \
                         and args[i] != UNKNOWN:
                     self._field_write(plan, a.attr, args[i], elem=False)
+                # B7 (T-c) completion: the same reverse flow for a
+                # plain local list passed to a callable - the
+                # callee's appends land in the caller's object, so
+                # the parameter's known list type is the local's
+                # type too (an Optional wrapper on the parameter
+                # is the parameter's own None default, not the
+                # local's). Without it a divert-sink local keeps
+                # an UNKNOWN element in the caller's body, a
+                # None-seeded list written from the sink keeps a
+                # NONE_T element, and the R-5 unwrap at a later
+                # append of the seeded list's elements never
+                # engages (Commit's _sink / _companion pair).
+                if isinstance(a, ast.Name) and args[i] != UNKNOWN:
+                    lt = args[i][1] if args[i][0] == "optional" \
+                        else args[i]
+                    cur = locals_.get(a.id, UNKNOWN)
+                    if cur[0] == "list" and lt[0] == "list":
+                        new = unify(cur, lt)
+                        if new != UNKNOWN and new != cur:
+                            locals_[a.id] = new
+                            self.changed = True
 
     # -- expression typing -------------------------------------------------
 
@@ -8738,6 +9342,17 @@ class Inference:
             return
         cur = plan.field_types[name]
         if elem:
+            if name in plan.decl_locked:
+                # B7 (T-b): a field seeded solely by a
+                # construct-local factory helper takes the
+                # helper's annotated return type over
+                # conflicting append evidence (the REM-3
+                # declared-wins discipline, extended from
+                # dataclass fields to factory-seeded state).
+                # The appends' Optional elements are the
+                # (T-c) hoist's concern at emission, not a
+                # reason to widen the stored shape.
+                return
             if cur[0] == "list":
                 new_elem = unify(cur[1], t)
                 if new_elem != cur[1] and new_elem != UNKNOWN:
@@ -11482,7 +12097,10 @@ class Scanner:
                         # Inference._check_lambda_sigs, not here.
                         continue
                     if not exportable_arg(
-                            t, dcs, self.tr._caps_for_type(t)):
+                            t, dcs, self.tr._caps_for_param(
+                                plan, node,
+                                argnames[i] if i < len(argnames)
+                                else None, t)):
                         an = argnames[i] if i < len(argnames) \
                             else f"arg{i}"
                         self.diags.add(
@@ -12099,6 +12717,12 @@ class Rewriter(ast.NodeTransformer):
             return self.generic_visit(node)
         outer = self.env
         outer_conv = self._tup_conv
+        outer_hoist = self._r5_hoist
+        # B7 (T-c): a hoist registered inside a lambda body
+        # would be drained ahead of the DEFINING statement,
+        # capturing the value at definition time; the hoist
+        # context does not cross the lambda boundary.
+        self._r5_hoist = None
         self._tup_conv = None
         node.args = self.visit(node.args)
         inner = dict(outer)
@@ -12113,6 +12737,7 @@ class Rewriter(ast.NodeTransformer):
         node.body = self.visit(node.body)
         self.env = outer
         self._tup_conv = outer_conv
+        self._r5_hoist = outer_hoist
         return node
 
     def visit_Try(self, node):
@@ -12146,7 +12771,9 @@ class Rewriter(ast.NodeTransformer):
         if isinstance(node.op, ast.MatMult):
             # PyMTL3's @= in update blocks is plain sequential
             # assignment to a signal; Codon has no such operator.
-            out = ast.Assign(targets=[node.target], value=node.value)
+            out = ast.Assign(
+                targets=[node.target],
+                value=self._bits_wrap(node.target, node.value))
             return ast.copy_location(out, node)
         return node
 
@@ -12454,6 +13081,11 @@ class Rewriter(ast.NodeTransformer):
                                     id="_promoted_elem",
                                     ctx=ast.Store()),
                                 iter=v, ifs=[], is_async=0)])
+        # L5: a Bits-typed field driven by an int/bool value
+        # takes the UInt wrap at block writes (see _bits_wrap).
+        if len(node.targets) == 1:
+            node.value = self._bits_wrap(node.targets[0],
+                                         node.value)
         # R-5 (f2): a tuple-shaped value assigned to a converted
         # (bare-tuple -> list) dataclass field becomes its list
         # shape. The target's base type comes from the body
@@ -12475,16 +13107,81 @@ class Rewriter(ast.NodeTransformer):
             t = self._env_type(node.value)
             for tgt in node.targets:
                 self._bind_env(tgt, t)
+            # A subscript write into a local list refines the
+            # local's element type in this walk too - the same
+            # rule Inference._bind_target applies in its own
+            # passes. Without it the walk keeps a None seed's
+            # NONE_T element for the whole body, and emission-
+            # time decisions that read the element type (the
+            # R-5 unwrap at an append of the seeded list's
+            # elements, guarded by an is-not-None check Codon
+            # cannot narrow through a subscript) never engage:
+            # Commit's _companion, seeded [None] * n and filled
+            # from the divert sink, appended into the resolve
+            # backlog (B7 (T-c)).
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Subscript) \
+                        and isinstance(tgt.value, ast.Name):
+                    cur = self.env.get(tgt.value.id, UNKNOWN)
+                    if cur[0] == "list":
+                        u = unify(cur[1], t)
+                        if u != UNKNOWN and u != cur[1]:
+                            self.env[tgt.value.id] = ("list", u)
         if hoisted:
-            pre = []
-            for tmp, et, elt in hoisted:
-                pre.append(ast.AnnAssign(
-                    target=ast.Name(id=tmp, ctx=ast.Store()),
-                    annotation=ast.parse(codon_type(et),
-                                         mode="eval").body,
-                    value=elt, simple=1))
-            return pre + [node]
+            return self._r5_prefix(hoisted) + [node]
         return node
+
+    def _bits_wrap(self, target, value):
+        """L5: a Bits-typed (UInt[k]) plan field driven by an
+        int/bool value takes the field-table writer's own wrap
+        ({path} = UInt[k]({val}), the collect_leaves write form)
+        at block writes too. The Rewriter otherwise emits model
+        assignments bare, so an int local driving a Bits1
+        OutPort (L1DCacheCL's sbuf_empty) failed realization
+        ('int' does not match expected type 'UInt[1]'). The
+        model form is idiomatic PyMTL3 - no CL model in the
+        tree constructs Bits values inside update blocks - so
+        the conversion belongs to the emission, confined to
+        UInt targets: the wrap fires only when the target's
+        plan type is bits (or optional bits) and the value's
+        inferred type is int/bool; a value already bits-typed,
+        or of undetermined type, is left bare."""
+        if self.plan is None or not is_s_attr(target):
+            return value
+        ft = self.plan.field_types.get(target.attr, UNKNOWN)
+        if ft[0] == "optional":
+            ft = ft[1]
+        if ft[0] != "bits":
+            return value
+        if isinstance(value, ast.Constant) \
+                and isinstance(value.value, (int, bool)):
+            vt = BOOL if isinstance(value.value, bool) else INT
+        elif self.inf is not None:
+            vt = self._env_type(value)
+        else:
+            vt = UNKNOWN
+        if vt[0] not in ("int", "bool"):
+            return value
+        out = ast.Call(
+            func=ast.Subscript(
+                value=ast.Name(id="UInt", ctx=ast.Load()),
+                slice=ast.Constant(value=ft[1]), ctx=ast.Load()),
+            args=[value], keywords=[])
+        return ast.copy_location(out, value)
+
+    def _r5_prefix(self, hoisted):
+        """The typed-temporary bindings a drained hoist set
+        emits ahead of its statement (R-5 f2's AnnAssign form:
+        an annotated assignment from Optional[et] is Codon's
+        implicit unwrap)."""
+        pre = []
+        for tmp, et, elt in hoisted:
+            pre.append(ast.AnnAssign(
+                target=ast.Name(id=tmp, ctx=ast.Store()),
+                annotation=ast.parse(codon_type(et),
+                                     mode="eval").body,
+                value=elt, simple=1))
+        return pre
 
     def _converted_field(self, node):
         """(dc name, field) when node is an attribute naming a
@@ -12570,8 +13267,93 @@ class Rewriter(ast.NodeTransformer):
             self.env[tmp] = et
         return ast.Name(id=tmp, ctx=ast.Load())
 
+    def visit_Expr(self, node):
+        # B7 (T-c): an .append(...) of a tuple literal into a
+        # List[Tuple[...]] registers unwrap hoists while its
+        # call is visited; drain them ahead of the statement -
+        # the visit_Assign R-5 pattern at expression-statement
+        # scope (all four in-tree append sites are bare
+        # expression statements).
+        if self._r5_hoist is not None:
+            return self.generic_visit(node)
+        self._r5_hoist = []
+        node = self.generic_visit(node)
+        hoisted = self._r5_hoist
+        self._r5_hoist = None
+        if hoisted:
+            return self._r5_prefix(hoisted) + [node]
+        return node
+
     def visit_Call(self, node):
         node = self.generic_visit(node)
+        if self.env is not None and self.plan is not None \
+                and self.inf is not None:
+            # B7 (T-c) completion: reverse flow for a plain local
+            # list passed to a construct-local helper - the
+            # callee's appends land in the caller's object, so
+            # the parameter's known list type types the local in
+            # this walk too (Inference._record_args applies the
+            # same rule in its own passes). Without it a
+            # divert-sink local keeps an UNKNOWN element here, a
+            # None-seeded list written from the sink keeps a
+            # NONE_T element, and the R-5 unwrap at a later
+            # append of the seeded list's elements never
+            # engages (Commit's _sink / _companion pair).
+            hname = None
+            if isinstance(node.func, ast.Attribute) \
+                    and is_s_attr(node.func):
+                hname = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                hname = node.func.id
+            if hname is not None \
+                    and hname in self.plan.helper_sigs:
+                hnode = self.plan.helpers().get(hname)
+                if hnode is not None:
+                    pnames = [a.arg for a in hnode.args.args]
+                    if pnames and pnames[0] in ("s", "self"):
+                        pnames = pnames[1:]
+                    pnames += [a.arg for a in hnode.args.kwonlyargs]
+                    pargs = self.plan.helper_sigs[hname][0]
+                    pairs = list(zip(pnames, pargs,
+                                     node.args + [None] * len(pnames)))
+                    by_kw = {kw.arg: kw.value
+                             for kw in node.keywords if kw.arg}
+                    for pname, ptype, anode in pairs:
+                        if anode is None:
+                            anode = by_kw.get(pname)
+                        if anode is None \
+                                or not isinstance(anode, ast.Name):
+                            continue
+                        lt = ptype[1] if ptype[0] == "optional" \
+                            else ptype
+                        cur = self.env.get(anode.id, UNKNOWN)
+                        if cur[0] == "list" and lt[0] == "list":
+                            u = unify(cur, lt)
+                            if u != UNKNOWN and u != cur:
+                                self.env[anode.id] = u
+        if self._r5_hoist is not None \
+                and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "append" \
+                and len(node.args) == 1 and not node.keywords \
+                and isinstance(node.args[0], ast.Tuple):
+            # B7 (T-c): a tuple literal bound for a known
+            # List[Tuple[...]] element type - an .append(...)
+            # argument - hoists an Optional-typed element the
+            # way a converted-field assignment does (the R-5
+            # mechanism generalized from Assign targets to
+            # append arguments): Codon does not narrow a
+            # guarded local into a tuple literal's element
+            # type either. _hoist_converted_elt passes every
+            # element whose own type is not Optional[et]
+            # through unchanged.
+            rt = self._env_type(node.func.value)
+            if rt[0] == "list" and rt[1][0] == "tuple":
+                ets = rt[1][1]
+                tup = node.args[0]
+                if len(tup.elts) == len(ets):
+                    tup.elts = [
+                        self._hoist_converted_elt(e, et)
+                        for e, et in zip(tup.elts, ets)]
         if self.inf is not None \
                 and isinstance(node.func, ast.Name) \
                 and node.func.id in self.inf.tr.dataclasses:
@@ -13493,7 +14275,7 @@ class Emitter:
             if hasattr(st, "lineno"):
                 self.chunk_src[len(self.L)] = (info, info.model_line(st),
                                                ctx)
-            self.L.append(indent(ast.unparse(st), prefix))
+            self.L.append(indent(_unparse_stmt(st), prefix))
 
     def rewritten_body(self, plan, node, rename_self, arg_types=None):
         body = [copy.deepcopy(b) for b in node.body]
@@ -13637,8 +14419,20 @@ class Emitter:
 
         def deps(dc):
             ds = set()
-            for _, t, _ in dc.fields:
+            for name, t, dtext in dc.fields:
                 self._dc_deps(t, ds)
+                # B2: a signature default that CONSTRUCTS another
+                # dataclass is a definition-time reference, hence
+                # an emission-order edge, even when the field's
+                # refined type does not name the constructed
+                # class. BL-2 body-constructed factory defaults
+                # evaluate at call time and are order-free.
+                if dtext and not (name in dc.factory_fields
+                                  and t[0] in _FACTORY_BODY_KINDS):
+                    for m in re.finditer(
+                            r"\b([A-Za-z_]\w*)\s*\(", dtext):
+                        if m.group(1) in self.tr.dataclasses:
+                            ds.add(m.group(1))
             return ds
 
         def visit(name):
@@ -13941,10 +14735,61 @@ class Emitter:
         L.append(f"        raise RuntimeError({msg!r})")
         L.append("")
 
+    def _emit_caller_proxy(self, plan, name, sig):
+        """B4 (T-b): the proxy for one ancestor-wired caller
+        port. The BL-3 placeholder's shape - a callable object
+        whose .method / .rdy.method the model's wired-tests
+        read - plus a target slot: the fields start as None
+        (the unwired value), the declaring parent's _init_state
+        binds them to the ultimate callee's bound methods, and
+        __call__ / rdy() delegate to the bound target instead
+        of raising. Unbound, the object is the placeholder:
+        calls raise and the wired-tests read None, exactly
+        PyMTL3's unconnected-port behaviour."""
+        L = self.L
+        arg_ts, ret_t = sig
+        base = f"{plan.key}_{name}_Proxy"
+        rdy = f"{base}Rdy"
+        msg = f"{plan.cls_name}.{name}: caller port is not " \
+              f"connected in this tree"
+        mtype = (f"Callable[[{', '.join(codon_type(t) for t in arg_ts)}]"
+                 f", {codon_type(ret_t) if ret_t != NONE_T else 'None'}]")
+        call_args = ", ".join(f"a{i}" for i in range(len(arg_ts)))
+        L.append(f"class {rdy}:")
+        L.append("    method: Optional[Callable[[], bool]]")
+        L.append("    def __init__(self):")
+        L.append("        self.method = None")
+        L.append("    def __call__(self) -> bool:")
+        L.append("        if self.method is not None:")
+        L.append("            return self.method()")
+        L.append(f"        raise RuntimeError({msg + ' (rdy)'!r})")
+        L.append("")
+        L.append(f"class {base}:")
+        L.append(f"    method: Optional[{mtype}]")
+        L.append(f"    rdy: {rdy}")
+        L.append("    def __init__(self):")
+        L.append("        self.method = None")
+        L.append(f"        self.rdy = {rdy}()")
+        params = ", ".join(["self"] + [
+            f"a{i}: {codon_type(t)}" for i, t in enumerate(arg_ts)])
+        ret_ann = f" -> {codon_type(ret_t)}" if ret_t != NONE_T \
+            else ""
+        L.append(f"    def __call__({params}){ret_ann}:")
+        L.append("        if self.method is not None:")
+        if ret_t != NONE_T:
+            L.append(f"            return self.method({call_args})")
+        else:
+            L.append(f"            self.method({call_args})")
+            L.append("            return")
+        L.append(f"        raise RuntimeError({msg!r})")
+        L.append("")
+
     def emit_component(self, plan):
         L, info = self.L, plan.info
         for pname, sig in plan.unwired_callers.items():
             self._emit_caller_placeholder(plan, pname, sig)
+        for pname, sig in plan.wired_callers.items():
+            self._emit_caller_proxy(plan, pname, sig)
         L.append(f"class {plan.key}:")
         all_fields = [(n, plan.field_types[n]) for n, _ in info.fields
                       if n not in plan.dropped_fields
@@ -13980,6 +14825,8 @@ class Emitter:
             L.append(f"    {name}: {codon_type(t)}")
         for pname in plan.unwired_callers:
             L.append(f"    {pname}: {plan.key}_{pname}_Unwired")
+        for pname in plan.wired_callers:
+            L.append(f"    {pname}: {plan.key}_{pname}_Proxy")
         L.append("    reset: bool")
         L.append("")
         # __init__: zero state, then (root only) elaborated init.
@@ -13995,6 +14842,9 @@ class Emitter:
         for pname in plan.unwired_callers:
             L.append(f"        self.{pname} = "
                      f"{plan.key}_{pname}_Unwired()")
+        for pname in plan.wired_callers:
+            L.append(f"        self.{pname} = "
+                     f"{plan.key}_{pname}_Proxy()")
         L.append("        self.reset = False")
         if plan is self.root:
             args = ", ".join(
@@ -14544,12 +15394,38 @@ class Emitter:
                     and isinstance(stmt.op, ast.FloorDiv) \
                     and _s_chain(stmt.target) \
                     and _s_chain(stmt.value):
-                # A signal connection (s.<...> //= s.<...>): in
+                # A connection (s.<...> //= s.<...>): in
                 # construct, //= is PyMTL3's connect operator, so
                 # this declares wiring, not an initializer. The
                 # net's member fields are separate storage in the
                 # mirror (all exposed in fields.json); emitting the
                 # statement verbatim would be a floordiv.
+                b4 = plan.port_binding_stmts.get(id(stmt))
+                if b4 is not None:
+                    # B4: a caller-port wiring this plan declares -
+                    # bind the owner's proxy to the ultimate
+                    # callee's bound methods, here, in construct
+                    # order (the subcomponents it names were
+                    # (re)created by the init statements above).
+                    # The binding lands only where the owner
+                    # carries the proxy; a port the tree left
+                    # unwired keeps its placeholder untouched.
+                    owner, lhs_chain, port, rhs_chain, callee, \
+                        has_rdy = b4
+                    if port in owner.wired_callers:
+                        lhs = "self" + "".join(
+                            f".{a}" for a in lhs_chain) \
+                            + f".{port}"
+                        rhs = "self" + "".join(
+                            f".{a}" for a in rhs_chain) \
+                            + f".{callee}"
+                        self.L.append(
+                            f"        {lhs}.method = {rhs}")
+                        if has_rdy:
+                            self.L.append(
+                                f"        {lhs}.rdy.method = "
+                                f"{rhs}_rdy")
+                        emitted_any = True
                 continue
             if isinstance(stmt, ast.AugAssign) \
                     and is_s_attr(stmt.target) \
@@ -15081,7 +15957,7 @@ class Emitter:
         if hasattr(st, "lineno"):
             self.chunk_src[len(self.L)] = (
                 plan.info, plan.info.model_line(st), "construct init")
-        self.L.append(indent(ast.unparse(st), "        "))
+        self.L.append(indent(_unparse_stmt(st), "        "))
 
     def emit(self):
         tr, root = self.tr, self.root
@@ -15738,7 +16614,7 @@ class Emitter:
                 t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
                 call_args.append(self._flatten_arg(
                     an, t, params, builds,
-                    self.tr._caps_for_type(t)))
+                    self.tr._caps_for_param(root, mnode, an, t)))
             args_sig = [n for n, _ in params]
             call = f"INSTS[h].{ifc}({', '.join(call_args)})"
             if builds:
@@ -15764,7 +16640,7 @@ class Emitter:
                         else UNKNOWN
                     rcall_args.append(self._flatten_arg(
                         an, t, rparams, rbuilds,
-                        self.tr._caps_for_type(t)))
+                        self.tr._caps_for_param(root, rnode, an, t)))
                 rsig_str = ", ".join(
                     ["h: int"] + [f"{n}: int" for n, _ in rparams])
                 L.append("@export")
@@ -15796,7 +16672,7 @@ class Emitter:
                 t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
                 call_args.append(self._flatten_arg(
                     an, t, params, builds,
-                    self.tr._caps_for_type(t)))
+                    self.tr._caps_for_param(tplan, mnode, an, t)))
             args_sig = [n for n, _ in params]
             call = (f"INSTS[h].{'.'.join(chain)}"
                     f"({', '.join(call_args)})")
@@ -15821,7 +16697,7 @@ class Emitter:
                         else UNKNOWN
                     rcall_args.append(self._flatten_arg(
                         an, t, rparams, rbuilds,
-                        self.tr._caps_for_type(t)))
+                        self.tr._caps_for_param(tplan, rnode, an, t)))
                 rsig_str = ", ".join(
                     ["h: int"] + [f"{n}: int" for n, _ in rparams])
                 L.append("@export")
@@ -16138,6 +17014,7 @@ def main():
             tr.inf = inf
             inf.run()
             tr.resolve_unwired_callers()
+            tr.resolve_wired_callers()
             Scanner(tr).scan_all()
             tr.build_schedules(root_plan, dut)
             for plan in tr.plans.values():
