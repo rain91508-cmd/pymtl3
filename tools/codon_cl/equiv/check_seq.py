@@ -36,6 +36,7 @@ import z3
 import c_encode
 import check_equiv
 import extract
+import sva_check
 import tir
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -341,13 +342,82 @@ def merge_entries(entries):
                     for oi in range(len(robs))]
                 obs.append((dobs, robs))
             merged['obs'] = obs
+            if 'probe_obs' in group[0]:
+                # Probe observations are model-only per-cycle
+                # values; merge them with the same If-selection
+                # as the fields they were sampled from.
+                merged['probe_obs'] = [
+                    [_merge_value(
+                        [(c, e['probe_obs'][ci][pi])
+                         for c, e in pairs])
+                     for pi in range(len(group[0]['probe_obs'][ci]))]
+                    for ci in range(len(group[0]['probe_obs']))]
             out.append(merged)
         except Exception:
             out.extend(group)
     return out
 
 
-def run_sequence(schema, ir, ref, ops, model_module, model_class):
+def _witness_inputs(m, xs, n):
+    def _long(v):
+        k = m.eval(v, model_completion=True).as_long()
+        return k - (1 << 64) if k >= (1 << 63) else k
+    return {c: (_long(xs[c][0]), _long(xs[c][1]))
+            for c in range(n)}
+
+
+def _sva_verdicts(entries, bundle, legal, xs, n):
+    """Property verdicts over a sequence's final entries
+    (model-only observations; the reference carries no
+    monitor). For an Assert: SAT of (entry condition,
+    reference condition, legality, every Assume clean,
+    bad != 0) is a violation, with the payload witness. For
+    an Assume: SAT of bad != 0 (without the Assume
+    conjunction) reports a path outside the assumed
+    environment. For a Cover: SAT of the sticky hit under
+    the Assume conjunction is coverage."""
+    out = []
+    for cprop in bundle.props:
+        status, witness = None, None
+        for e in entries:
+            base = _and(e['cond'], e['ref_cond'], legal)
+            if cprop.kind == 'cover':
+                q = _and(base, *sva_check.assume_terms(
+                    e['fields'], bundle),
+                    e['fields'][cprop.hitsticky_field] != 0)
+                want = 'COVERED'
+            elif cprop.kind == 'assume':
+                q = _and(base, e['fields'][cprop.bad_field] != 0)
+                want = 'VIOLATED'
+            else:
+                q = _and(base, *sva_check.assume_terms(
+                    e['fields'], bundle),
+                    e['fields'][cprop.bad_field] != 0)
+                want = 'SAT'
+            s = z3.Solver()
+            s.add(q)
+            if s.check() == z3.sat:
+                status, witness = want, _witness_inputs(
+                    s.model(), xs, n)
+                break
+        if status is None:
+            status = {'cover': 'NOT-COVERED', 'assume': 'HOLDS',
+                      'assert': 'UNSAT'}[cprop.kind]
+        out.append({'label': cprop.label, 'kind': cprop.kind,
+                    'status': status, 'inputs': witness})
+    return out
+
+
+def run_sequence(schema, ir, ref, ops, model_module, model_class,
+                 sva=None, probes=None):
+    """Run one directed op sequence. With sva (a compiled
+    monitor bundle), property verdicts are appended to the
+    result tuple. With probes (resolved ProbeRecords from
+    sva_extract), per-cycle probe observations are appended
+    after them: one result dict per probe, {'name', 'layer',
+    'kind': 'probe', 'series': [per-entry [per-cycle value]]} -
+    model-only observations, never compared against the
+    reference."""
     ex = tir.Executor(symbolic=True)
     fields0 = sym_fields(ex, ir.initial_fields())
     n = len(ops)
@@ -357,6 +427,9 @@ def run_sequence(schema, ir, ref, ops, model_module, model_class):
     entries = [{'fields': fields0, 'cond': True,
                 'ref_state': [z3.BitVecVal(v, 64) for v in REF_INIT_STATE],
                 'ref_cond': True, 'obs': [], 'ret': None}]
+    if probes is not None:
+        for e in entries:
+            e['probe_obs'] = []
     for c, opname in enumerate(ops):
         data_c, idx_c = xs[c]
         if opname == 'write':
@@ -409,7 +482,23 @@ def run_sequence(schema, ir, ref, ops, model_module, model_class):
                     cond2 = _and(cc, c_tick)
                     if not _feasible(cond2):
                         continue
+                    if sva is not None or probes is not None:
+                        # The cycle's monitor steps: leaf row
+                        # from the pre-issue state, the issued
+                        # op, and the post-tick state. Probe
+                        # values are sampled from the same
+                        # pre-issue state and inputs.
+                        inputs = sva_check.sm_inputs(
+                            e['fields'], ref_op, f2, ex)
+                        if sva is not None:
+                            f2, cond2 = sva_check.run_steps(
+                                ex, ir, sva, f2, cond2, e['fields'],
+                                inputs)
                     e2 = dict(e, fields=f2, cond=cond2, ret=ret)
+                    if probes is not None:
+                        e2['probe_obs'] = e['probe_obs'] + [
+                            sva_check.probe_row(
+                                ex, probes, e['fields'], inputs)]
                     for e3, dobs in dut_observe(ex, ir, e2):
                         e3['ref_state'] = rs
                         e3['ref_cond'] = ref_cond2
@@ -418,6 +507,18 @@ def run_sequence(schema, ir, ref, ops, model_module, model_class):
         entries = merge_entries(nxt)
         if not entries:
             raise AssertionError(f"sequence died at cycle {c}")
+    # --- property verdicts (present only with sva) ---
+    prop_results = (_sva_verdicts(entries, sva, legal, xs, n)
+                    if sva is not None else None)
+    _extra = (prop_results,) if sva is not None else ()
+    if probes is not None:
+        probe_results = [
+            {'name': p.name, 'layer': p.layer, 'kind': 'probe',
+             'series': [[row[pi] for row in e['probe_obs']]
+                        for e in entries]}
+            for pi, p in enumerate(probes)]
+        _extra = _extra + (probe_results,)
+
     # --- final check ---
     for e in entries:
         terms = []
@@ -449,8 +550,8 @@ def run_sequence(schema, ir, ref, ops, model_module, model_class):
                 if dv != rv:
                     first = (c, dv, rv)
                     break
-            return ('SAT', inputs, first)
-    return ('UNSAT', None, None)
+            return ('SAT', inputs, first) + _extra
+    return ('UNSAT', None, None) + _extra
 
 
 def replay(schema, ops, inputs, model_module, model_class,
@@ -496,20 +597,43 @@ def main():
     ap.add_argument('--model-class')
     ap.add_argument('--model-dir')
     ap.add_argument('--replay', action='store_true')
+    ap.add_argument('--sva', action='store_true',
+                    help='also check the SM SVA properties '
+                         '(sva_sm_model.StorageManagerSVA) '
+                         'through their TIR monitors')
     a = ap.parse_args()
     with open(a.schema) as f:
         schema = json.load(f)
     mm = a.model_module or schema['model']['module']
     mc = a.model_class or schema['model']['class']
     ir = check_equiv.extract_ir(schema, mm, mc, a.model_dir)
+    bundle = None
+    if a.sva:
+        import sva_compile
+        import sva_extract
+        census = sva_extract.census_of(ir)
+        params = dict(schema['model']['params'])
+        params['cfg_entry_factory'] = lambda: 0
+        _, records = sva_extract.harvest(
+            'sva_sm_model', 'StorageManagerSVA', params, HERE,
+            census=census, inputs={'op', 'pop_accepted'})
+        bundle = sva_compile.compile_records(records)
+        bundle.augment(ir)
     ll = os.path.join(HERE, schema['reference']['llvm_ir'])
     ref = RefEncoder(ll, schema['reference']['step'])
     worst = 0
     for seq in schema['sequences']:
         t0 = time.time()
-        status, inputs, first = run_sequence(
-            schema, ir, ref, seq['ops'], mm, mc)
+        res = run_sequence(schema, ir, ref, seq['ops'], mm, mc,
+                           sva=bundle)
+        status, inputs, first = res[:3]
         print(f"  [{time.time() - t0:.1f}s]", flush=True)
+        if len(res) > 3:
+            for pr in res[3]:
+                print(f"  SVA {pr['kind']} {pr['label']}: "
+                      f"{pr['status']}")
+                if pr['status'] == 'SAT':
+                    worst = 3
         if status == 'UNSAT':
             print(f"EQUIVALENT: sequence {seq['name']} "
                   f"({len(seq['ops'])} cycles, all payloads)")

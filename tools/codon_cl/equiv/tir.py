@@ -181,7 +181,9 @@ class TEnv:
 
 def parse_ann_desc(node, records, component_classes):
     """Annotation AST -> type descriptor, or None when the type is
-    outside the dialect (dicts, sets, callables, ...)."""
+    outside the dialect (dicts, sets, callables with arguments,
+    ...). A nullary Callable is the entry-factory shape: its
+    descriptor is ('factory', return descriptor)."""
     if isinstance(node, ast.Name):
         if node.id in ('int', 'bool', 'str'):
             return node.id
@@ -194,6 +196,21 @@ def parse_ann_desc(node, records, component_classes):
         if node.value.id == 'Optional':
             inner = parse_ann_desc(node.slice, records, component_classes)
             return ('opt', inner) if inner is not None else None
+        if node.value.id == 'Callable':
+            # Callable[[], T] -> ('factory', T): a constant-returning
+            # callable field (the entry factory). The translator
+            # presents cfg_entry_factory as such a field; its value
+            # is captured at _init_state time as a FactoryVal. A
+            # callable taking arguments cannot be a constant
+            # factory and stays outside the dialect.
+            sl = node.slice
+            if not isinstance(sl, ast.Tuple) or len(sl.elts) != 2:
+                return None
+            arglist, ret = sl.elts
+            if not isinstance(arglist, ast.List) or arglist.elts:
+                return None
+            inner = parse_ann_desc(ret, records, component_classes)
+            return ('factory', inner) if inner is not None else None
         if node.value.id == 'List':
             inner = parse_ann_desc(node.slice, records, component_classes)
             return ('list', inner) if inner is not None else None

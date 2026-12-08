@@ -936,6 +936,65 @@ tick-walled, cursor family closed at gate level),
 so any future Stage C ruling would be for a reduced
 grid over the provable cells.
 
+M5 addendum 13 - the SVA program (2026-12-07/08,
+user "go with the plan"; design of record
+pymtl3_sva_design.md in the staging area). A
+Zaozi-style SVA property system for PyMTL3 CL
+models, built on this flow and now COMPLETE
+(Stages 0-4). Properties are declared in the
+model's construct() with Assert / Assume / Cover
+over a sequence/property AST; a checker-side
+harvester validates the leaves against the
+extracted TIR census (a Python assert in model
+source is dropped by the extractor - these are
+not); ONE semantics, the concrete evaluator,
+serves three discharge layers: simulation
+checking, bounded directed + symbolic proofs
+through a monitor synthesized in TIR after
+extraction (the existing checkers run unchanged;
+an Assert is a model-only bad == 0 observation),
+and all-lengths inductive proofs through
+property-generic generated clauses (monitor bad /
+age / history-provenance over ghost states) with
+Assumes carried as a per-cycle legality filter.
+A native-SVA bind-file emitter covers the RTL
+path. Headline results, all on StorageManagerCL:
+P1 (pop needs count) and P2 (reset empties next)
+proven at ALL lengths (35/35 inductive cells
+each); P3 proven under its Assume A1 at all
+lengths (35/35, the (pop, qlen 0) cell vacuous
+under the filter); the Stage 4 contract
+sm_boundary - Require: a pop is issued only on a
+nonempty queue; Ensure: an issued pop is always
+accepted - proven at all lengths under the
+Require (35/35 cells) and REFUTED without it at
+every layer, so the dependence is demonstrated,
+not asserted. Contracts are grouping + boundary
+roles over the Assume/Assert machinery;
+assume/guarantee COMPOSITION was not built and
+is out of scope for this flow (no composition
+theorem). Layer-bound probes expose internal
+fields as model-only observations and as property
+leaves; stripping a referenced probe's layer
+fails the harvest with a named error. Fragment
+limits, fail-loud everywhere: the monitor
+compiler refuses Within, GotoRep, NonConsecRep,
+Eventually, Until, and PropNot (no finite
+decision window), and multi-clock, unbounded
+ranges, and inductive liveness do not map under
+Q7. Bookkeeping: run_sva.sh runs all seven SVA
+gates and is wired into run_all.sh as its own
+leg (quick mode shrinks only the two inductive
+grids, to qlen=2); run_all.sh --quick is green
+WITH the leg (M1/M2/M3/M5 at expected verdicts,
+SVA=PASS). The M3 factory baseline break found
+during Stage 0+1 (a Callable-annotated field
+falling out of the modeled-state subset) was
+fixed equiv-side in gen_extract.py. Open, by
+the design's own record: FTQCL as the second
+target (priced at FTQ prices, not attempted),
+the refused fragment, and composition.
+
 ## 8. Questions and rulings (all ruled 2026-12-01)
 
 - Q1 Model class for v1 extraction: RULED (a) CL FIRST, 2026-12-01.

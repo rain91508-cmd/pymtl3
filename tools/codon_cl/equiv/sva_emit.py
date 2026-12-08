@@ -1,0 +1,160 @@
+# sva_emit.py - SVA emission for the non-equiv path
+# (pymtl3_sva_design.md 6): the same property ASTs that the
+# equiv flow proves are printed as native SystemVerilog
+# assertions, in a companion checker module meant to be bound
+# into the model's generated Verilog:
+#
+#   bind <ModelModule> sva_checker_<Model> u_sva_checker (.*);
+#
+# Naming facts this rests on (verified in the design note):
+# PyMTL3's Verilog backend names each component's module by
+# get_component_unique_name - the full name if short and clean,
+# else Name__<hash>; ports keep their attribute names, port
+# arrays flatten as name__idx, and every module carries
+# implicit clk/reset ports. What is NOT verified (design note
+# 6): internal (non-port) wire names in the emitted module -
+# so this emitter takes the conservative route: every leaf
+# becomes a checker-module input port, and the bind is written
+# with (.*) plus a leaf map comment; wiring internal leaves is
+# the integrator's one-line-per-leaf job. CL models have no
+# generated Verilog at all - for them the emitted module is a
+# reviewable statement of the properties, and the equiv flow
+# (not RTL simulation) is the checker.
+#
+# Leaves print as their port names; value leaves are 64-bit
+# signed, matching the flow's int64 domain.
+
+import sva
+from sva import SvaError
+
+_BINOP_SV = {"&": "&&", "|": "||", "^": "^", "==": "==", "!=": "!=",
+             "<": "<", "<=": "<=", ">": ">", ">=": ">=",
+             "+": "+", "-": "-", "*": "*"}
+
+
+def port_name(key):
+    """Mangle a trace key / input name to an SV identifier."""
+    return (key.replace(".", "_").replace("[", "__")
+            .replace("]", ""))
+
+
+def _leaf_key(leaf):
+    if isinstance(leaf, sva.ResolvedLeaf):
+        return leaf.key
+    if isinstance(leaf, sva.InputLeaf):
+        return leaf.name
+    raise SvaError(
+        f"sva_emit needs resolved records (leaf {leaf.describe()} "
+        "is unresolved); run sva_extract first")
+
+
+def expr_sv(e):
+    if isinstance(e, sva.Const):
+        return str(e.value)
+    if isinstance(e, sva.LeafExpr):
+        return port_name(_leaf_key(e.leaf))
+    if isinstance(e, sva.UnOp):
+        if e.op == "~":
+            return f"!({expr_sv(e.arg)})"
+        raise SvaError(f"emit: bad unary op {e.op!r}")
+    if isinstance(e, sva.BinOp):
+        return (f"({expr_sv(e.lhs)} {_BINOP_SV[e.op]} "
+                f"{expr_sv(e.rhs)})")
+    raise SvaError(f"emit: unknown expr {type(e).__name__}")
+
+
+def _delay(dmin, dmax):
+    return f"##{dmin}" if dmin == dmax else f"##[{dmin}:{dmax}]"
+
+
+def seq_sv(q):
+    if isinstance(q, sva.BSeq):
+        return f"({expr_sv(q.expr)})"
+    if isinstance(q, sva.Delay):
+        return f"(1'b1 {_delay(q.dmin, q.dmax)} {seq_sv(q.inner)})"
+    if isinstance(q, sva.Concat):
+        return f"({seq_sv(q.lhs)} {_delay(q.dmin, q.dmax)} {seq_sv(q.rhs)})"
+    if isinstance(q, sva.Rep):
+        rep = (f"[*{q.lo}]" if q.lo == q.hi else f"[*{q.lo}:{q.hi}]")
+        return f"({seq_sv(q.inner)} {rep})"
+    if isinstance(q, sva.GotoRep):
+        return f"({seq_sv(q.inner)} [*->{q.n}])"
+    if isinstance(q, sva.NonConsecRep):
+        return f"({seq_sv(q.inner)} [*={q.n}])"
+    if isinstance(q, sva.SeqAnd):
+        return f"({seq_sv(q.lhs)} and {seq_sv(q.rhs)})"
+    if isinstance(q, sva.Intersect):
+        return f"({seq_sv(q.lhs)} intersect {seq_sv(q.rhs)})"
+    if isinstance(q, sva.Throughout):
+        return f"({expr_sv(q.expr)} throughout {seq_sv(q.inner)})"
+    if isinstance(q, sva.Within):
+        return f"({seq_sv(q.inner)} within {seq_sv(q.outer)})"
+    raise SvaError(f"emit: unknown sequence {type(q).__name__}")
+
+
+def prop_sv(p):
+    if isinstance(p, sva.BProp):
+        return f"({expr_sv(p.expr)})"
+    if isinstance(p, sva.SeqProp):
+        return seq_sv(p.seq)
+    if isinstance(p, sva.Implies):
+        op = "|->" if p.overlapped else "|=>"
+        return f"({seq_sv(p.ant)} {op} {prop_sv(p.cons)})"
+    if isinstance(p, sva.Always):
+        return f"(always {prop_sv(p.inner)})"
+    if isinstance(p, sva.Eventually):
+        return f"(s_eventually {prop_sv(p.inner)})"
+    if isinstance(p, sva.Until):
+        op = "until_with" if p.with_ else "until"
+        return f"({prop_sv(p.lhs)} {op} {prop_sv(p.rhs)})"
+    if isinstance(p, sva.PropAnd):
+        return f"({prop_sv(p.lhs)} and {prop_sv(p.rhs)})"
+    if isinstance(p, sva.PropOr):
+        return f"({prop_sv(p.lhs)} or {prop_sv(p.rhs)})"
+    if isinstance(p, sva.PropNot):
+        return f"(not {prop_sv(p.inner)})"
+    raise SvaError(f"emit: unknown property {type(p).__name__}")
+
+
+def emit(records, top_name, clk="clk"):
+    """Print the checker module for resolved records. Returns
+    the SystemVerilog text."""
+    keys = []
+    for rec in records:
+        for leaf in sva.iter_leaves(rec):
+            k = _leaf_key(leaf)
+            if k not in keys:
+                keys.append(k)
+    lines = [
+        "// Generated by sva_emit.py - do not edit.",
+        f"// Checker for the SVA properties registered on {top_name}.",
+        "// Bind into the model's module with:",
+        f"//   bind {top_name} sva_checker_{top_name} "
+        "u_sva_checker (.*);",
+        "// Leaf ports (name <- trace/census key):",
+    ]
+    for k in keys:
+        lines.append(f"//   {port_name(k)} <- {k}")
+    ports = [f"input logic {clk}"]
+    ports += [f"input logic signed [63:0] {port_name(k)}" for k in keys]
+    lines.append(f"module sva_checker_{top_name} (")
+    lines.append(",\n".join("  " + p for p in ports))
+    lines.append(");")
+    contract_open = None
+    for rec in records:
+        if rec.contract != contract_open:
+            contract_open = rec.contract
+            if contract_open is not None:
+                lines.append(
+                    f"  // contract {contract_open} "
+                    "(Require = assume, Ensure = assert):")
+        dis = ""
+        if rec.disable is not None:
+            dis = f" disable iff ({expr_sv(rec.disable)})"
+        kw = {"assert": "assert", "assume": "assume",
+              "cover": "cover"}[rec.kind]
+        lines.append(
+            f"  {rec.label}: {kw} property "
+            f"(@(posedge {clk}){dis} {prop_sv(rec.prop)});")
+    lines.append("endmodule")
+    return "\n".join(lines) + "\n"

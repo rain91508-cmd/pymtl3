@@ -51,6 +51,7 @@ import c_encode
 import check_equiv
 import check_seq
 import extract
+import sva_check
 import tir
 
 OPS = check_seq.OPS
@@ -139,7 +140,53 @@ def merge_all(entries):
         return entries
 
 
-def run_symbolic(schema, ir, ref, n_cycles):
+def _sva_verdicts(entries, bundle, legal, xs, n, op_by_code):
+    """Property verdicts over the symbolic layer's final
+    entries (model-only observations; the reference carries
+    no monitor). Same query forms as check_seq._sva_verdicts;
+    witnesses are (opnames, per-cycle (data, idx) payloads)."""
+    out = []
+    for cprop in bundle.props:
+        status, witness = None, None
+        for e in entries:
+            base = _and(e['cond'], e['ref_cond'], legal)
+            if cprop.kind == 'cover':
+                q = _and(base, *sva_check.assume_terms(
+                    e['fields'], bundle),
+                    e['fields'][cprop.hitsticky_field] != 0)
+                want = 'COVERED'
+            elif cprop.kind == 'assume':
+                q = _and(base, e['fields'][cprop.bad_field] != 0)
+                want = 'VIOLATED'
+            else:
+                q = _and(base, *sva_check.assume_terms(
+                    e['fields'], bundle),
+                    e['fields'][cprop.bad_field] != 0)
+                want = 'SAT'
+            s = z3.Solver()
+            s.add(q)
+            if s.check() == z3.sat:
+                m = s.model()
+
+                def _long(v):
+                    k = m.eval(v, model_completion=True).as_long()
+                    return (k - (1 << 64) if k >= (1 << 63)
+                            else k)
+                opnames = [op_by_code[_long(xs[c][0])]
+                           for c in range(n)]
+                inputs = {c: (_long(xs[c][1]), _long(xs[c][2]))
+                          for c in range(n)}
+                status, witness = want, (opnames, inputs)
+                break
+        if status is None:
+            status = {'cover': 'NOT-COVERED', 'assume': 'HOLDS',
+                      'assert': 'UNSAT'}[cprop.kind]
+        out.append({'label': cprop.label, 'kind': cprop.kind,
+                    'status': status, 'witness': witness})
+    return out
+
+
+def run_symbolic(schema, ir, ref, n_cycles, sva=None):
     ex = tir.Executor(symbolic=True)
     fields0 = check_seq.sym_fields(ex, ir.initial_fields())
     xs = {c: (z3.BitVec(f'op_{c}', 64), z3.BitVec(f'data_{c}', 64),
@@ -206,6 +253,12 @@ def run_symbolic(schema, ir, ref, n_cycles):
                         cond2 = _and(cc, c_tick)
                         if _infeasible(cond2):
                             continue
+                        if sva is not None:
+                            inputs = sva_check.sm_inputs(
+                                e['fields'], ref_op, f2, ex)
+                            f2, cond2 = sva_check.run_steps(
+                                ex, ir, sva, f2, cond2,
+                                e['fields'], inputs)
                         rs, robs, rcond = ref_step_multi(
                             ref, e['ref_state'], ref_op, data_c,
                             idx_c, _and(legal, cond2))
@@ -230,6 +283,12 @@ def run_symbolic(schema, ir, ref, n_cycles):
         print(f"  cycle {c}: {len(entries)} entr"
               f"{'y' if len(entries) == 1 else 'ies'} after merge",
               flush=True)
+    # --- property verdicts (present only with sva) ---
+    prop_results = (_sva_verdicts(entries, sva, legal, xs,
+                                  n_cycles, op_by_code)
+                    if sva is not None else None)
+    _extra = (prop_results,) if sva is not None else ()
+
     # --- final check ---
     for e in entries:
         terms = []
@@ -257,8 +316,8 @@ def run_symbolic(schema, ir, ref, n_cycles):
                 if dv != rv:
                     first = (c, dv, rv)
                     break
-            return ('SAT', opnames, inputs, first)
-    return ('UNSAT', None, None, None)
+            return ('SAT', opnames, inputs, first) + _extra
+    return ('UNSAT', None, None, None) + _extra
 
 
 def main():
@@ -270,6 +329,10 @@ def main():
     ap.add_argument('--model-dir')
     ap.add_argument('--cycles', type=int)
     ap.add_argument('--replay', action='store_true')
+    ap.add_argument('--sva', action='store_true',
+                    help='also check the SM SVA properties '
+                         '(sva_sm_model.StorageManagerSVA) '
+                         'through their TIR monitors')
     a = ap.parse_args()
     with open(a.schema) as f:
         schema = json.load(f)
@@ -278,17 +341,36 @@ def main():
     n_cycles = a.cycles or schema.get('symbolic', {}).get(
         'cycles', 10)
     ir = check_equiv.extract_ir(schema, mm, mc, a.model_dir)
+    bundle = None
+    if a.sva:
+        import sva_compile
+        import sva_extract
+        census = sva_extract.census_of(ir)
+        params = dict(schema['model']['params'])
+        params['cfg_entry_factory'] = lambda: 0
+        _, records = sva_extract.harvest(
+            'sva_sm_model', 'StorageManagerSVA', params, HERE,
+            census=census, inputs={'op', 'pop_accepted'})
+        bundle = sva_compile.compile_records(records)
+        bundle.augment(ir)
     ll = os.path.join(HERE, schema['reference']['llvm_ir'])
     ref = check_seq.RefEncoder(ll, schema['reference']['step'])
     t0 = time.time()
-    status, opnames, inputs, first = run_symbolic(
-        schema, ir, ref, n_cycles)
+    res = run_symbolic(schema, ir, ref, n_cycles, sva=bundle)
+    status, opnames, inputs, first = res[:4]
     dt = time.time() - t0
+    sva_worst = False
+    if len(res) > 4:
+        for pr in res[4]:
+            print(f"  SVA {pr['kind']} {pr['label']}: "
+                  f"{pr['status']}")
+            if pr['status'] == 'SAT':
+                sva_worst = True
     if status == 'UNSAT':
         print(f"EQUIVALENT: all op sequences of length {n_cycles} "
               f"at depth {DEPTH} (all payloads and indices) "
               f"[{dt:.1f}s]")
-        return 0
+        return 3 if sva_worst else 0
     in_str = ', '.join(
         f"c{c}: {opnames[c]} data={inputs[c][0]} idx={inputs[c][1]}"
         for c in range(n_cycles))

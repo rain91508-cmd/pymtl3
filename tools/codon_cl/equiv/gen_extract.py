@@ -98,6 +98,12 @@ def _desc_ok(d, records, top=True):
         return d in ('int', 'bool') or (top and d == 'str')
     if d[0] == 'opt':
         return _desc_ok(d[1], records, False)
+    if d[0] == 'factory':
+        # A constant-returning callable field (the entry factory):
+        # modeled state - its FactoryVal is captured by the
+        # concrete _init_state execution and read back by the
+        # executor's factory-call fallback.
+        return _desc_ok(d[1], records, False)
     if d[0] == 'list':
         return _desc_ok(d[1], records, False)
     if d[0] == 'tuple':
@@ -118,6 +124,8 @@ def _placeholder(d, records):
             return ()
         if d[0] == 'opt':
             return None
+        if d[0] == 'factory':
+            return None  # absent until _init_state assigns it
         if d[0] == 'record':
             return tuple(_leaf_placeholder(t, records)
                          for t in records[d[1]]['types'])

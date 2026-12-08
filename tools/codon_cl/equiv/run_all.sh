@@ -1,18 +1,21 @@
 #!/bin/bash
 # run_all.sh - the M4 regression entry point for the codon_cl
 # equivalence checker (EQUIV_PLAN.md): runs the M1, M2, M3 and M5
-# suites in order and reports one verdict. Every leg inside the
+# suites in order, then the SVA suite (run_sva.sh), and reports
+# one verdict. Every leg inside the
 # suites checks its expected verdict itself (correct pairs must
 # prove, exit 0; broken fixtures must produce a replayed
 # counterexample, exit 3 - a broken fixture going UNSAT fails
 # its suite), so this wrapper only has to aggregate suite exit
-# codes. All three suites run even if an early one fails.
+# codes. All suites run even if an early one fails.
 #
 # Usage: ./run_all.sh [--quick]
 #   --quick   keep every differential gate and every broken-
 #             fixture control, but run the two long proof legs
 #             at reduced depth (symbolic-op proof at L=2, the
 #             inductive grid at qlen=2 only): ~3.5 min, not ~7.
+#             The SVA suite follows the same convention: its
+#             inductive grid legs run at qlen=2 only.
 #
 # Dependency resolution - first hit wins, every choice is
 # printed before the run, and each can be forced by setting
@@ -118,6 +121,11 @@ for m in 1 2 3 5; do
   if ./run_m$m.sh; then st=PASS; else st=FAIL; overall=1; fi
   summary="$summary M$m=$st($((SECONDS - t0))s)"
 done
+
+t0=$SECONDS
+echo "================ SVA suite ================"
+if ./run_sva.sh; then st=PASS; else st=FAIL; overall=1; fi
+summary="$summary SVA=$st($((SECONDS - t0))s)"
 
 echo "run_all:$summary -> $([ $overall -eq 0 ] && echo PASS || echo FAIL)"
 exit $overall
