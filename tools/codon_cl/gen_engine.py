@@ -132,6 +132,8 @@ def codon_type(t):
         return k
     if k == "bits":
         return f"UInt[{t[1]}]"
+    if k == "vecvalue":
+        return f"Int[{t[1]}]"
     if k == "list":
         return f"List[{codon_type(t[1])}]"
     if k == "dict":
@@ -161,6 +163,8 @@ def zero_value(t):
         return "0.0"
     if k == "bits":
         return f"UInt[{t[1]}](0)"
+    if k == "vecvalue":
+        return f"Int[{t[1]}](0)"
     if k == "list":
         return "[]"
     if k == "dict":
@@ -722,6 +726,40 @@ def literal_node(v):
     return ast.Constant(value=v)
 
 
+_vecvalue_field_cache = {}
+
+
+def _field_is_vecvalue(cls, fname):
+    """V-2.5c: does cls's source annotation for fname fold
+    to the VecValue alias? The runtime field type is the
+    plain int the alias names (the alias is erased), so the
+    answer reads the class's source annotation - the same
+    declaration read as DataclassInfo's _fold_vec_alias.
+    Cached per (module, class, field); any failure reads as
+    False (the plain literal stands)."""
+    key = (cls.__module__, cls.__qualname__, fname)
+    if key in _vecvalue_field_cache:
+        return _vecvalue_field_cache[key]
+    ok = False
+    try:
+        import inspect
+        tree = ast.parse(inspect.getsource(cls))
+        cdef = next(n for n in tree.body
+                    if isinstance(n, ast.ClassDef))
+        mod = sys.modules.get(cls.__module__)
+        for node in cdef.body:
+            if isinstance(node, ast.AnnAssign) \
+                    and isinstance(node.target, ast.Name) \
+                    and node.target.id == fname:
+                t = annotation_type(ast.unparse(node.annotation))
+                ok = _fold_vec_alias(t, mod)[0] == "vecvalue"
+                break
+    except Exception:
+        ok = False
+    _vecvalue_field_cache[key] = ok
+    return ok
+
+
 def _literalize_value(v, depth=0):
     """Dialect text for an elaborated value, or None when the
     value cannot be written as a literal: scalars, None, enum
@@ -767,9 +805,17 @@ def _literalize_value(v, depth=0):
     if dc_mod.is_dataclass(v) and not isinstance(v, type):
         parts = []
         for f in dc_mod.fields(v):
-            txt = _literalize_value(getattr(v, f.name), depth + 1)
+            fv = getattr(v, f.name)
+            txt = _literalize_value(fv, depth + 1)
             if txt is None:
                 return None
+            if isinstance(fv, int) and not isinstance(fv, bool) \
+                    and _field_is_vecvalue(type(v), f.name):
+                # V-2.5c: an int literal does not realize
+                # against the mirror's Int[VLEN] parameter
+                # (the V-0 default arm's nested form); the
+                # literal carries the width explicitly.
+                txt = f"Int[{_vec_width()}]({txt})"
             parts.append(f"{f.name}={txt}")
         return f"{type(v).__name__}({', '.join(parts)})"
     return None
@@ -3578,6 +3624,17 @@ def _resolve_whole_quoted(text, module):
     obj = module.__dict__.get(inner)
     if isinstance(obj, type) and dc_mod.is_dataclass(obj):
         return ("dataclass", inner)
+    if inner == "VecBits" and isinstance(obj, type) \
+            and hasattr(obj, "get_element") \
+            and hasattr(obj, "set_element"):
+        # V-0: pyisa's VecBits is a plain class, not a
+        # dataclass, so the arm above misses it - but a
+        # quoted "VecBits" field is the vector value type,
+        # materialized in engines by the translator's own
+        # mirror (see _vecbits_mirror_lines).  The duck
+        # check keeps the exception to the one class that
+        # carries the element surface.
+        return ("dataclass", "VecBits")
     return None
 
 
@@ -3625,6 +3682,142 @@ def _fold_enum_field_type(t, module):
     return t
 
 
+# The checked-in configuration's VLEN (pyisa's
+# isa_config), used when no generated static-ISA tables
+# module has been imported into this process.  The tables
+# module's SB_VLEN - the same config value, carried
+# through the abi stamp - wins whenever one is loaded.
+_VEC_VLEN_FALLBACK = 128
+_vec_width_cache = None
+
+
+def _vec_width():
+    """VLEN for compiled-land vector widths (the VecBits
+    mirror's Int width, the VecValue fold's width).  Sourced
+    from a loaded generated static-ISA tables module's
+    SB_VLEN (pyisa's isa_config value via the abi stamp);
+    two loaded tables modules that disagree refuse
+    generation - a width is a configuration fact, not a
+    per-engine choice.  With no tables module loaded, the
+    checked-in configuration's value is the fallback."""
+    global _vec_width_cache
+    if _vec_width_cache is not None:
+        return _vec_width_cache
+    found = None
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        if not getattr(mod, "__name__", "").endswith(
+                "static_isa_tables"):
+            continue
+        v = getattr(mod, "SB_VLEN", None)
+        if isinstance(v, int) and not isinstance(v, bool):
+            if found is not None and found != v:
+                raise RuntimeError(
+                    "gen_engine: static-ISA tables modules "
+                    f"disagree on SB_VLEN ({found} vs {v})")
+            found = v
+    _vec_width_cache = found if found is not None \
+        else _VEC_VLEN_FALLBACK
+    return _vec_width_cache
+
+
+def _fold_vec_alias(t, module):
+    """V-0: a dataclass field annotated with the VecValue
+    alias (compute_result_ifc's name for a full vector
+    value - a plain int in Python land) is typed
+    ("vecvalue", VLEN): the mirror emits Int[VLEN], so the
+    compiled dialect arm's lane assembly lands in a field
+    wide enough to hold it (an i64 field would truncate
+    the assembly's high lane silently).  Resolution reads
+    the name in the defining module's namespace and checks
+    it IS the int alias - a declaration read, like the
+    enum fold beside it."""
+    if module is None or not isinstance(t, tuple):
+        return t
+    if len(t) == 2 and t[0] == "dataclass" and t[1] == "VecValue":
+        if module.__dict__.get("VecValue") is int:
+            return ("vecvalue", _vec_width())
+        return t
+    if len(t) == 2 and t[0] == "optional":
+        inner = _fold_vec_alias(t[1], module)
+        if inner != t[1]:
+            return ("optional", inner)
+    return t
+
+
+def _vec_call_fold_module(module):
+    """V-2.5c: the VecValue CALL form - source `VecValue(x)`
+    is the widening conversion the alias names (int(x) in
+    Python land); its compiled form is the Int[VLEN]
+    conversion. The fold applies only where the name in
+    the body's home module IS the int alias - the same
+    declaration read as _fold_vec_alias."""
+    return module is not None \
+        and module.__dict__.get("VecValue") is int
+
+
+# The VecBits mirror (V-0): the compiled form of pyisa's
+# VecBits, emitted into an engine ahead of the dataclasses
+# when a reachable dataclass carries a VecBits field.  The
+# shape is the probe-verified one (an Int[VLEN] value plus
+# the vlen/sew the Python class carries; element access is
+# the shift/mask algebra over the value).  Widths come
+# from _vec_width() - the configuration of record, never
+# a literal at a use site.
+_VECBITS_MIRROR = '''
+class VecBits:
+    _value: Int[{W}]
+    _vlen: int
+    _sew: int
+
+    def __init__(self, value: Int[{W}] = Int[{W}](0), vlen: int = {W}, sew: int = 8):
+        self._value = value
+        self._vlen = vlen
+        self._sew = sew
+
+    def get_element(self, i: int, sew: Optional[int] = None) -> int:
+        s = self._sew if sew is None else sew
+        return int((self._value >> (i * s)) & Int[{W}]((1 << s) - 1))
+
+    def set_element(self, i: int, val: int, sew: Optional[int] = None):
+        s = self._sew if sew is None else sew
+        mask = (1 << s) - 1
+        self._value = (self._value & ~(Int[{W}](mask) << (i * s))) | (Int[{W}](val & mask) << (i * s))
+
+    @property
+    def value(self) -> Int[{W}]:
+        return self._value
+
+    @value.setter
+    def value(self, v: Int[{W}]):
+        self._value = v
+
+    def to_list(self, sew: Optional[int] = None) -> List[int]:
+        s = self._sew if sew is None else sew
+        return [self.get_element(i, s) for i in range(self._vlen // s)]
+
+    @staticmethod
+    def from_list(elements: List[int], vlen: int = {W}, sew: int = 8) -> VecBits:
+        vb = VecBits(Int[{W}](0), vlen, sew)
+        for i in range(len(elements)):
+            if i * sew < vlen:
+                vb.set_element(i, elements[i], sew)
+        return vb
+
+    def __int__(self) -> int:
+        return int(self._value)
+
+    def __eq__(self, other: VecBits) -> bool:
+        return self._value == other._value and self._vlen == other._vlen
+
+'''
+
+
+def _vecbits_mirror_lines(width):
+    return _VECBITS_MIRROR.replace("{W}", str(width)).splitlines()
+
+
 class DataclassInfo:
     def __init__(self, cls):
         self.cls = cls
@@ -3666,6 +3859,7 @@ class DataclassInfo:
                     t = _resolve_whole_quoted(
                         ann_text, self.module) or UNKNOWN
                 t = _fold_enum_field_type(t, self.module)
+                t = _fold_vec_alias(t, self.module)
                 dnode = stmt.value if stmt.value is not None \
                     else defaults.get(name)
                 dtext = None
@@ -4493,6 +4687,30 @@ class Translator:
                             sig = (args, ret)
                     elif "codon_cl_python_only" in decos:
                         rec["python_only"] = True
+                        # V-1 (link 8, R2): the raising form -
+                        # @codon_cl_python_only("message") makes
+                        # the compiled stub raise AssertionError
+                        # with that message instead of returning
+                        # the zero value: a named loud boundary
+                        # for a def whose Python body performs
+                        # work compiled land cannot serve (the
+                        # vec dest copy), never a silent zero.
+                        for d in dnode.decorator_list:
+                            f = d.func if isinstance(d, ast.Call) \
+                                else None
+                            if f is not None \
+                                    and ((isinstance(f, ast.Name)
+                                          and f.id
+                                          == "codon_cl_python_only")
+                                         or (isinstance(f, ast.Attribute)
+                                             and f.attr
+                                             == "codon_cl_python_only")) \
+                                    and d.args \
+                                    and isinstance(d.args[0],
+                                                   ast.Constant) \
+                                    and isinstance(d.args[0].value, str):
+                                rec["python_only_raise"] = \
+                                    d.args[0].value
                         if dnode.returns is not None:
                             sig = (sig[0], annotation_type(
                                 ast.unparse(dnode.returns)))
@@ -4784,6 +5002,45 @@ class Translator:
                 return ("open", None)
             return ("open", None)
 
+        def dict_compare_values(e, module):
+            """V-1: a comparison against a module-level
+            constant dict - the generated seam tables'
+            membership / subscript / .get() idiom - enumerates
+            the field's candidate values exactly: the dict's
+            str keys for a bare table, its str values for a
+            subscript or .get() read. Returns None when e does
+            not resolve to such a dict."""
+            obj = _MISSING
+            want_values = False
+            base = None
+            if isinstance(e, (ast.Name, ast.Attribute)):
+                base = e
+            elif isinstance(e, ast.Subscript):
+                want_values = True
+                base = e.value
+            elif isinstance(e, ast.Call) \
+                    and isinstance(e.func, ast.Attribute) \
+                    and e.func.attr == "get":
+                want_values = True
+                base = e.func.value
+            if isinstance(base, ast.Name):
+                obj = module.__dict__.get(base.id, _MISSING) \
+                    if module is not None else _MISSING
+            elif isinstance(base, ast.Attribute) \
+                    and module is not None:
+                try:
+                    obj = eval(compile(ast.Expression(base),
+                                       "<strh>", "eval"),
+                               dict(module.__dict__))
+                except Exception:
+                    obj = _MISSING
+            if not isinstance(obj, dict):
+                return None
+            if want_values:
+                return {v for v in obj.values()
+                        if isinstance(v, str)}
+            return {k for k in obj if isinstance(k, str)}
+
         def bind_target(t, value, module, st):
             """Carrier/literal bookkeeping for one assignment
             target; returns True when group state changed."""
@@ -4929,7 +5186,12 @@ class Translator:
                             if k == "lit":
                                 ent["values"] |= vs
                             elif k == "open":
-                                mark_open(other, module)
+                                dv = dict_compare_values(
+                                    other, module)
+                                if dv is not None:
+                                    ent["values"] |= dv
+                                else:
+                                    mark_open(other, module)
                         else:
                             for side, other in ((a, b), (b, a)):
                                 if isinstance(side, ast.Name) \
@@ -8196,6 +8458,19 @@ class Inference:
             fn = func.id
             if fn == "int":
                 return INT
+            if fn == "VecValue" and len(node.args) == 1 \
+                    and not node.keywords:
+                # V-2.5c: the VecValue call form types as the
+                # folded alias type when the name resolves to
+                # the int alias in the body's module or in a
+                # dataclass's module of this program (the
+                # Rewriter emits the Int[VLEN] conversion).
+                mods = [plan.info.module] if plan is not None \
+                    else []
+                mods += [dc.module for dc in
+                         self.tr.dataclasses.values()]
+                if any(_vec_call_fold_module(m) for m in mods):
+                    return ("vecvalue", _vec_width())
             if fn == "bool":
                 return BOOL
             if fn == "str":
@@ -11485,9 +11760,24 @@ class Inference:
                           rec["node"]))
         for plan, table, key, node in cands:
             args, ret = self._sig(table, key, node)
-            if ret[0] != "list" or ret[1][0] != "optional":
+            if ret[0] != "list":
                 continue
-            inner = ret[1][1]
+            if ret[1][0] == "optional":
+                inner = ret[1][1]
+            else:
+                # V-1 (link 3, T): a DECLARED List[X] return
+                # over a provable-fill body (FUPool's hoisted
+                # _make_pipeline_row): the declaration already
+                # carries the reconciled type, so the recorded
+                # return stands - but the fill proof must still
+                # be recorded, or the Emitter keeps the verbatim
+                # [None] seed and Codon types the local
+                # List[Optional[X]] against the declared
+                # return. The fill-type check below is the
+                # same gate as the Optional arm's: an unproven
+                # or mismatched fill records nothing and the
+                # mismatch stays build-visible.
+                inner = ret[1]
             if inner in (UNKNOWN, NONE_T) \
                     or not type_complete(inner):
                 continue
@@ -12077,7 +12367,8 @@ class Scanner:
                      rplan.rdy_sigs[rifc][0], None))
         for where, arg_ts, anode in audit_sigs:
             for t in arg_ts:
-                self._audit_str_leaves(t, where, info, anode)
+                self._audit_str_leaves(t, where, info, anode,
+                                       top=True)
         for ifc, (mref, rref, _) in info.interfaces.items():
             for kind, sigs, ref in (("method", plan.method_sigs, mref),
                                     ("rdy", plan.rdy_sigs, rref)):
@@ -12121,10 +12412,16 @@ class Scanner:
                         f"it would be emitted as int while the body "
                         f"uses the real type; {remedy}")
 
-    def _audit_str_leaves(self, t, where, info, node, leaf=None):
+    def _audit_str_leaves(self, t, where, info, node, leaf=None,
+                          top=False):
         """REM-4 (mechanism A): walk one exported argument type;
         every str leaf must sit at a dataclass-field anchor whose
-        intern set is closed (see _check_export_types)."""
+        intern set is closed (see _check_export_types). `top`
+        marks a method argument's own type (not a leaf nested in
+        a tuple/list/optional): a bare str there crosses as a
+        real str (V-1 link 10 - Codon's @export carries str,
+        the getUnit op_class case), which the Emitter's
+        _flatten_arg top arm emits verbatim."""
         k = t[0]
         if k == "dataclass":
             dc = self.tr.dataclasses.get(t[1])
@@ -12145,6 +12442,13 @@ class Scanner:
                                    leaf=None)
         elif k == "str":
             if leaf is None:
+                if top:
+                    # V-1 (link 10): a bare str argument of an
+                    # exported method crosses as a real str;
+                    # nested str leaves (tuple/list elements,
+                    # optionals) keep the refusal below - no
+                    # reconstruction exists for them.
+                    return
                 self.diags.add(
                     ERROR, info, node, where,
                     "a str argument crosses the export ABI, "
@@ -13286,6 +13590,19 @@ class Rewriter(ast.NodeTransformer):
 
     def visit_Call(self, node):
         node = self.generic_visit(node)
+        if isinstance(node.func, ast.Name) \
+                and node.func.id == "VecValue" \
+                and len(node.args) == 1 and not node.keywords \
+                and _vec_call_fold_module(self.home):
+            # V-2.5c: VecValue(x) -> Int[VLEN](x), the
+            # compiled form of the widening conversion (the
+            # annotation fold's call-form sibling, priced in
+            # the V-2.5 program's R1).
+            node.func = ast.Subscript(
+                value=ast.Name(id="Int", ctx=ast.Load()),
+                slice=ast.Constant(value=_vec_width()),
+                ctx=ast.Load())
+            return node
         if self.env is not None and self.plan is not None \
                 and self.inf is not None:
             # B7 (T-c) completion: reverse flow for a plain local
@@ -14258,6 +14575,13 @@ _MISSING = object()
 _FACTORY_BODY_KINDS = ("list", "dict", "dataclass", "tuple",
                        "optional")
 
+# V-1 (link 9, T): scalar value kinds whose mirror materializes
+# Optional when the model's default for the field is None - a
+# bare `int = None` field is ill-typed on its face (Codon
+# matches the default's NoneType against the declared type at
+# construction), whatever the evidence that typed the field.
+_NONE_DEFAULT_SCALARS = ("int", "bool", "float", "bits")
+
 
 class Emitter:
     def __init__(self, tr, root_plan, inf=None, fields_mode="interface"):
@@ -14447,6 +14771,27 @@ class Emitter:
             visit(name)
         return out
 
+    def _needs_vecbits_mirror(self):
+        """V-0: the VecBits mirror is emitted when a
+        reachable dataclass carries a VecBits field and no
+        registered dataclass IS VecBits (pyisa's is a plain
+        class, so none registers)."""
+        if "VecBits" in self.tr.dataclasses:
+            return False
+        for dc in self.tr.dataclasses.values():
+            ds = set()
+            for _n, t, _d in dc.fields:
+                self._dc_deps(t, ds)
+            if "VecBits" in ds:
+                return True
+        for rec in self.tr.module_helpers.values():
+            node = rec.get("node")
+            if node is not None and any(
+                    isinstance(n, ast.Name) and n.id == "VecBits"
+                    for n in ast.walk(node)):
+                return True
+        return False
+
     def _dc_deps(self, t, acc):
         if t[0] == "dataclass":
             acc.add(t[1])
@@ -14472,11 +14817,26 @@ class Emitter:
         emit_fields = [(n, t, d) for n, t, d in dc.fields
                        if n not in dc.python_only_fields]
         L.append(f"class {dc.name}:")
-        for name, t, _ in emit_fields:
-            L.append(f"    {name}: {codon_type(t)}")
+        for name, t, dtext in emit_fields:
+            ann = codon_type(t)
+            if dtext == "None" and t[0] in _NONE_DEFAULT_SCALARS:
+                # V-1 (link 9, T): a None default on a
+                # value-typed field materializes Optional in
+                # the mirror regardless of the evidence that
+                # typed the field. Dataclass/list fields keep
+                # their verbatim form (the WBInfo shape is
+                # byte-identical in building engines).
+                ann = f"Optional[{ann}]"
+            L.append(f"    {name}: {ann}")
         params = []
         for name, t, dtext in emit_fields:
             d = dtext if dtext is not None else zero_value(t)
+            if t[0] == "vecvalue" and d == "0":
+                # V-0: a plain 0 default does not realize
+                # against an Int[VLEN] parameter (Codon
+                # matches the literal's int type exactly);
+                # the zero value carries the width.
+                d = zero_value(t)
             if name in dc.factory_fields \
                     and t[0] in _FACTORY_BODY_KINDS:
                 # BL-2 (M1): a factory value cannot sit in the
@@ -14494,7 +14854,11 @@ class Emitter:
                     else f"Optional[{codon_type(t)}]"
                 params.append(f"{name}: {ann} = None")
             else:
-                params.append(f"{name}: {codon_type(t)} = {d}")
+                ann = codon_type(t)
+                if dtext == "None" \
+                        and t[0] in _NONE_DEFAULT_SCALARS:
+                    ann = f"Optional[{ann}]"
+                params.append(f"{name}: {ann} = {d}")
         L.append(f"    def __init__(self, {', '.join(params)}):")
         if not emit_fields:
             L.append("        pass")
@@ -14642,7 +15006,17 @@ class Emitter:
             # pyisa-presence probe is False, the pyisa
             # fallback is unservable). Its Python body (a
             # bridge call) is dropped.
-            self.L.append(f"    return {zero_value(ret)}")
+            # V-1 (link 8, R2): the raising form
+            # (@codon_cl_python_only("message")) emits a stub
+            # that raises AssertionError with the message -
+            # the boundary is loud and named in the engine
+            # text, never a silent zero.
+            if "python_only_raise" in rec:
+                self.L.append(
+                    f"    raise AssertionError("
+                    f"{rec['python_only_raise']!r})")
+            else:
+                self.L.append(f"    return {zero_value(ret)}")
             self.L.append("")
             return
         body = [copy.deepcopy(b) for b in node.body]
@@ -15984,6 +16358,8 @@ class Emitter:
             L.append(f"{ent['emit']}: {ent['ann']} = {ent['text']}")
         if tr.module_consts:
             L.append("")
+        if self._needs_vecbits_mirror():
+            L.extend(_vecbits_mirror_lines(_vec_width()))
         for dc in self.topo_dataclasses():
             self.emit_dataclass(dc)
         for key in sorted(tr.module_helpers,
@@ -16381,7 +16757,7 @@ class Emitter:
     # -- method exports ---------------------------------------------------------
 
     def _flatten_arg(self, aname, t, params, builds, caps=None,
-                     leaf=None):
+                     leaf=None, top=False):
         """Flatten one method argument into export params; returns the
         expression to pass to the method. A list flattens to a count
         parameter plus the per-index flattened element params, capped
@@ -16404,6 +16780,13 @@ class Emitter:
             # closed, so a missing/open entry here is unreachable
             # on a checked-clean tree; fall back to the raw param
             # rather than crash if reached anyway.
+            if leaf is None and top:
+                # V-1 (link 10): a bare str argument of an
+                # exported method crosses as a real str (see
+                # _audit_str_leaves' top arm); the signature
+                # renders the pair's "str" verbatim.
+                params.append((aname, "str"))
+                return aname
             params.append((aname, "int"))
             if leaf is not None:
                 ent = self.tr.str_interns.get(leaf)
@@ -16454,7 +16837,8 @@ class Emitter:
             self._project_exports(ifc, call, ret, args_sig, [])
             return
         L = self.L
-        sig = ", ".join(["h: int"] + [f"{n}: int" for n in args_sig])
+        sig = ", ".join(["h: int"] + [f"{n}: {ty}"
+                                      for n, ty in args_sig])
 
         def one(suffix, body_lines, ret_int=True):
             L.append("@export")
@@ -16588,8 +16972,8 @@ class Emitter:
                 raise AssertionError(f"unprojectable type {t}")
 
         proj("", "r", ret, None, [])
-        sig_head = ", ".join(["h: int"] + [f"{n}: int"
-                                           for n in args_sig])
+        sig_head = ", ".join(["h: int"] + [f"{n}: {ty}"
+                                           for n, ty in args_sig])
         L = self.L
         for suffix, params, body in acc:
             sig = sig_head + "".join(f", {p}: int" for p in params)
@@ -16601,21 +16985,39 @@ class Emitter:
             L.append(f"    {body}")
             L.append("")
 
+    def _export_argnames(self, node):
+        """The parameter names paired with an interface
+        method's signature slots at an export. The slots
+        exclude a leading receiver (the REM-2 pairing: _sig
+        creates them receiver-free and the class-method
+        emission emits the method with self), so the name
+        list drops it too. At baseline the export harvest
+        took the bound def's RAW parameter list - a
+        class-body def's leading s / self (the component
+        instance) became a phantom int argument in the
+        wrapper and was passed into the method's self slot
+        (V-1 link 4: FUPool's five eng_fu_operand_*
+        wrappers)."""
+        names = [a.arg for a in node.args.args] if node else []
+        if names and names[0] in ("s", "self"):
+            names = names[1:]
+        return names
+
     def emit_method_exports(self):
         root = self.root
         for ifc, (mref, rref, _) in root.info.interfaces.items():
             sig = root.method_sigs.get(ifc)
             mnode = _ref_node(root.info, mref)
-            argnames = [a.arg for a in mnode.args.args] \
-                if mnode else []
+            argnames = self._export_argnames(mnode)
             params, builds = [], []
             call_args = []
             for i, an in enumerate(argnames):
                 t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
                 call_args.append(self._flatten_arg(
                     an, t, params, builds,
-                    self.tr._caps_for_param(root, mnode, an, t)))
-            args_sig = [n for n, _ in params]
+                    self.tr._caps_for_param(root, mnode, an, t),
+                    top=True))
+            args_sig = list(params)
             call = f"INSTS[h].{ifc}({', '.join(call_args)})"
             if builds:
                 # Rebuild the export with build lines before the call:
@@ -16630,8 +17032,7 @@ class Emitter:
             if rref is not None:
                 L = self.L
                 rnode = _ref_node(root.info, rref)
-                rargnames = [a.arg for a in rnode.args.args] \
-                    if rnode else []
+                rargnames = self._export_argnames(rnode)
                 rsig = root.rdy_sigs.get(ifc)
                 rparams, rbuilds = [], []
                 rcall_args = []
@@ -16640,9 +17041,10 @@ class Emitter:
                         else UNKNOWN
                     rcall_args.append(self._flatten_arg(
                         an, t, rparams, rbuilds,
-                        self.tr._caps_for_param(root, rnode, an, t)))
+                        self.tr._caps_for_param(root, rnode, an, t),
+                        top=True))
                 rsig_str = ", ".join(
-                    ["h: int"] + [f"{n}: int" for n, _ in rparams])
+                    ["h: int"] + [f"{n}: {ty}" for n, ty in rparams])
                 L.append("@export")
                 L.append(f"def eng_{ifc}_rdy({rsig_str}) -> int:")
                 for b in rbuilds:
@@ -16664,16 +17066,16 @@ class Emitter:
             mref, rref, _ = tplan.info.interfaces[ifc]
             sig = tplan.method_sigs.get(ifc)
             mnode = _ref_node(tplan.info, mref)
-            argnames = [a.arg for a in mnode.args.args] \
-                if mnode else []
+            argnames = self._export_argnames(mnode)
             params, builds = [], []
             call_args = []
             for i, an in enumerate(argnames):
                 t = sig[0][i] if sig and i < len(sig[0]) else UNKNOWN
                 call_args.append(self._flatten_arg(
                     an, t, params, builds,
-                    self.tr._caps_for_param(tplan, mnode, an, t)))
-            args_sig = [n for n, _ in params]
+                    self.tr._caps_for_param(tplan, mnode, an, t),
+                    top=True))
+            args_sig = list(params)
             call = (f"INSTS[h].{'.'.join(chain)}"
                     f"({', '.join(call_args)})")
             if builds:
@@ -16687,8 +17089,7 @@ class Emitter:
             if rref is not None:
                 L = self.L
                 rnode = _ref_node(tplan.info, rref)
-                rargnames = [a.arg for a in rnode.args.args] \
-                    if rnode else []
+                rargnames = self._export_argnames(rnode)
                 rsig = tplan.rdy_sigs.get(ifc)
                 rparams, rbuilds = [], []
                 rcall_args = []
@@ -16697,9 +17098,10 @@ class Emitter:
                         else UNKNOWN
                     rcall_args.append(self._flatten_arg(
                         an, t, rparams, rbuilds,
-                        self.tr._caps_for_param(tplan, rnode, an, t)))
+                        self.tr._caps_for_param(tplan, rnode, an, t),
+                        top=True))
                 rsig_str = ", ".join(
-                    ["h: int"] + [f"{n}: int" for n, _ in rparams])
+                    ["h: int"] + [f"{n}: {ty}" for n, ty in rparams])
                 L.append("@export")
                 L.append(f"def eng_{name}_rdy({rsig_str}) -> int:")
                 for b in rbuilds:
@@ -16714,7 +17116,8 @@ class Emitter:
         # Same shapes as _return_exports, with arg-construction lines
         # prepended. Only scalar/dataclass returns are supported here.
         L = self.L
-        sig = ", ".join(["h: int"] + [f"{n}: int" for n in args_sig])
+        sig = ", ".join(["h: int"] + [f"{n}: {ty}"
+                                      for n, ty in args_sig])
         if ret == NONE_T:
             L.append("@export")
             L.append(f"def eng_{ifc}({sig}):")
