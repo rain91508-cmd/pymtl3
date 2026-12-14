@@ -53,11 +53,17 @@ class P:
     OpClass_DirectBranch = "DirectBranchOp"
 
 
+_OPCLASS_BY_INT = [P.OpClass_NoOp, P.OpClass_IntAlu]
+
+
 def opclass_str_for_int(i):
     """Plain-str producer (the get_opclass_str_for_int
-    shape): always returns a str."""
-    return {0: P.OpClass_NoOp,
-            1: P.OpClass_IntAlu}.get(i, P.OpClass_NoOp)
+    shape): always returns a str.  (Dict elimination
+    Route E: the dict-literal .get form retired for the
+    indexed list, mirroring the real params.py
+    conversion in F10.)"""
+    return _OPCLASS_BY_INT[i] if 0 <= i and i < 2 \
+        else P.OpClass_NoOp
 
 
 class DeclaredInt:

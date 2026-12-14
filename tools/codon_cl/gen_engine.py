@@ -90,6 +90,33 @@ BUILTINS_OK = {"int", "bool", "abs", "min", "max", "len", "range",
 DYNAMIC_CALLS = {"getattr", "setattr", "delattr", "eval", "exec",
                  "open", "isinstance", "type", "globals", "locals",
                  "vars", "hasattr"}
+# Dict elimination (Route E): the dict-specific method names
+# whose call on a dict-TYPED state/carrier/local value is
+# refused in translated bodies. Keyed on the receiver's type,
+# never on the name alone (lists share .pop/.clear/.copy).
+DICT_METHODS = {"get", "items", "keys", "values", "setdefault",
+                "update"}
+# Dict elimination section 5 exclusion: the diagnostic perf
+# readout's dict returns are host-called only (the R-8 program
+# classified them diagnostic-only); bodies with these names
+# are outside the in-body dict arm, exactly as the model-side
+# dict_guard censuses them as a named exclusion.
+DICT_ARM_EXEMPT_BODIES = {"get_perf", "get_train_census"}
+# Dict elimination (Route E) scope limit: the r8_fixtures
+# model is exempt from the in-body refusal - it exists to
+# pin the translator's dict kind and the backdoor's dict
+# form, both of which remain SUPPORTED dialect (the
+# ("dict", K, V) kind retirement is a separate generator
+# item, out of this landing's scope).  The refusal governs
+# model code; the fixture is translator test territory,
+# named here so the exemption is visible, not silent.
+DICT_ARM_EXEMPT_DIRS = {"r8_fixtures"}
+
+
+def _dict_arm_exempt_file(path):
+    import os as _os
+    return _os.path.basename(_os.path.dirname(
+        str(path))) in DICT_ARM_EXEMPT_DIRS
 CONTAINER_METHODS = {"append", "extend", "pop", "get", "keys",
                      "values", "items", "clear", "copy", "index",
                      "count", "remove", "insert", "update", "setdefault"}
@@ -1250,6 +1277,16 @@ def indent(text, prefix):
                      for line in text.splitlines())
 
 
+def _type_has_dict(t):
+    """True when a translator Type tuple contains the
+    ("dict", K, V) kind anywhere (dict elimination Route E)."""
+    if not isinstance(t, tuple) or not t:
+        return False
+    if t[0] == "dict":
+        return True
+    return any(_type_has_dict(e) for e in t[1:])
+
+
 def is_s_attr(node, attr=None):
     return isinstance(node, ast.Attribute) \
         and isinstance(node.value, ast.Name) and node.value.id == "s" \
@@ -1266,18 +1303,6 @@ def _s_chain(node):
     if isinstance(node, ast.Name) and node.id == "s":
         return tuple(reversed(parts))
     return None
-
-
-def _is_backref_call(node):
-    """An object.__setattr__(target, "name", value) call - the
-    pattern-A back-reference declaration shape."""
-    return isinstance(node, ast.Call) and len(node.args) == 3 \
-        and isinstance(node.func, ast.Attribute) \
-        and node.func.attr == "__setattr__" \
-        and isinstance(node.func.value, ast.Name) \
-        and node.func.value.id == "object" \
-        and isinstance(node.args[1], ast.Constant) \
-        and isinstance(node.args[1].value, str)
 
 
 def _kw(call_node):
@@ -2736,18 +2761,6 @@ class ModelInfo:
         # at any construct nesting depth.
         self._find_setattr_decls()
 
-        # Parent-injected back-references (Sweep Grill 2 pattern A,
-        # ruled (a) 2026-11-30): `object.__setattr__(child, "_x",
-        # s.<ref>)` in construct declares a back-reference field on
-        # the child, filled by the parent at build time - PyMTL3
-        # forbids the plain assignment, so the setattr IS the
-        # declaration. Recognized shapes: a direct s-chain target,
-        # or a loop variable ranging over a tuple of s-chains.
-        # Recorded as (target_chain, name, value_chain), chains
-        # relative to this component.
-        self.backrefs = []
-        self._find_backrefs(self.construct_stmts, {})
-
         # Construct locals (for captured-local promotion): names
         # assigned anywhere in construct outside nested functions.
         self.local_assigns = {}
@@ -2815,54 +2828,6 @@ class ModelInfo:
                 self.fields = [(a, st) for a, st in self.fields
                                if a != attr]
                 del self.field_nodes[attr]
-
-    def _find_backrefs(self, stmts, loop_vars):
-        for stmt in stmts:
-            if isinstance(stmt, ast.For) \
-                    and isinstance(stmt.target, ast.Name) \
-                    and isinstance(stmt.iter, (ast.Tuple, ast.List)):
-                chains, ok = [], True
-                for elt in stmt.iter.elts:
-                    ch = _s_chain(elt)
-                    if ch is None:
-                        ok = False
-                        break
-                    chains.append(ch)
-                if ok:
-                    lv = dict(loop_vars)
-                    lv[stmt.target.id] = chains
-                    self._find_backrefs(stmt.body, lv)
-                    self._find_backrefs(stmt.orelse, loop_vars)
-                    continue
-                self._find_backrefs(stmt.body, loop_vars)
-                self._find_backrefs(stmt.orelse, loop_vars)
-            elif isinstance(stmt, ast.If):
-                self._find_backrefs(stmt.body, loop_vars)
-                self._find_backrefs(stmt.orelse, loop_vars)
-            elif isinstance(stmt, ast.Expr):
-                self._match_backref(stmt.value, loop_vars)
-
-    def _match_backref(self, node, loop_vars):
-        if not isinstance(node, ast.Call) or len(node.args) != 3:
-            return
-        f = node.func
-        if not (isinstance(f, ast.Attribute) and f.attr == "__setattr__"
-                and isinstance(f.value, ast.Name)
-                and f.value.id == "object"):
-            return
-        target, name_node, value = node.args
-        if not (isinstance(name_node, ast.Constant)
-                and isinstance(name_node.value, str)):
-            return
-        vchain = _s_chain(value)
-        if vchain is None:
-            return
-        tchain = _s_chain(target)
-        if tchain is not None:
-            self.backrefs.append((tchain, name_node.value, vchain))
-        elif isinstance(target, ast.Name) and target.id in loop_vars:
-            for ch in loop_vars[target.id]:
-                self.backrefs.append((ch, name_node.value, vchain))
 
     def _resolve_factory_refs(self):
         used = set()
@@ -5290,13 +5255,17 @@ class Plan:
         self.method_sigs = {}         # ifc -> ([arg Types], ret Type)
         self.rdy_sigs = {}            # ifc -> ([arg Types], ret Type)
         self.covered_fields = []
-        self.backref_fields = {}      # name -> target Plan (pattern A)
+        self.backref_fields = {}      # name -> target Plan: fields
+                                      # holding a reference to
+                                      # another component, filled at
+                                      # build time by an attach call
+                                      # or a callback registration
+                                      # (the pattern-A setattr
+                                      # population retired
+                                      # 2026-12-14)
         self.aliases = {}             # name -> [hops from s] (cluster 6):
                                       # construct re-exports of a
                                       # subcomponent's (or own) port
-        self.backref_wiring = []      # (chain, name, value_chain):
-                                      # setattr declarations this
-                                      # plan makes on its descendants
         self.backref_tuples = {}      # name -> Type: attach fields
                                       # holding a tuple of components
         self.attach_wiring = []       # (owner_chain, method, field,
@@ -5402,6 +5371,7 @@ class Translator:
         self.diags = Diagnostics()
         self.infos = {}               # cls_name -> ModelInfo
         self.construct_dynamic_sites = []  # SM flagging census
+        self.dict_census_sites = []  # dict elimination census
         self.plans = {}               # key -> Plan
         self._wired_bindings = {}     # id(owner plan) -> set of
         self.unexported_internal_ifcs = set()  # root ifcs
@@ -5471,14 +5441,15 @@ class Translator:
         not flagged); classes the translator never analyzes
         are not covered. object.__setattr__ calls are flagged
         as their own named category (back-reference
-        injection): the two retained injections - target
-        members _sb_ref and _iq_parent_ref, load-bearing
-        because a plain assignment would register the
-        referenced component as a child - are allowlisted by
-        target member name (flagged and listed, never
-        silent, not counted against the gate); any other
-        object.__setattr__ target is an unallowlisted
-        dynamic site.
+        injection). The category's allowlist is RETIRED with
+        the pattern-A apparatus (2026-12-14): the model's
+        injections were replaced by method interfaces
+        (backref Routes A+B), no target member is allowlisted
+        any longer (the allowlisted field below is now always
+        False), and the Scanner refuses the shape at
+        generation (Scanner._check_backref_forms) - this
+        census remains the channel that lists the site for
+        the record.
 
         Each site is (file, line, form, cls_name, member,
         allowlisted); member is the target name for
@@ -5517,9 +5488,88 @@ class Translator:
                         (info.file, node.lineno,
                          "object.__setattr__", info.cls_name,
                          member,
-                         member in ("_sb_ref", "_iq_parent_ref")))
+                         False))
         sites.sort()
         self.construct_dynamic_sites = sites
+        return sites
+
+    def collect_dict_census(self):
+        """Dict elimination (Route E) flagging arm: census the
+        dict forms that remain LEGAL at generation time - the
+        construct-time and module-level forms the in-body
+        refusal (Scanner._check_dict_forms) does not reach:
+
+        - dict-typed component state: a plan field whose type
+          contains the ("dict", ...) kind, and construct-body
+          assignments to s.* whose value is a dict literal or a
+          dict() call or whose annotation names Dict[...];
+        - module-constant dict tables materialized into the
+          engine (the F10 tables): module_consts entries whose
+          value is a dict.
+
+        These forms are WARNING-flagged, never refused: the
+        F10 tables are read-only constants whose conversion
+        is a separate generator/dialect item (STOP-2 for the
+        string-keyed family), and the translator serves roots
+        outside the CL model. The CL model's own zero outside
+        the F10 census is enforced model-side by
+        dict_guard.py. Returns a sorted list of
+        (where, line, form, cls_name) and records it on
+        self.dict_census_sites."""
+        sites = []
+        for plan in self.plans.values():
+            info = plan.info
+            for fname, ftype in plan.field_types.items():
+                if _type_has_dict(ftype):
+                    sites.append((info.file, 0,
+                                  f"dict-typed state field "
+                                  f"{fname}",
+                                  info.cls_name))
+        seen = set()
+        stack = list(self.infos.values())
+        while stack:
+            info = stack.pop()
+            if id(info) in seen:
+                continue
+            seen.add(id(info))
+            stack.extend(info.bases)
+            if info.construct is None:
+                continue
+            for node in _walk_construct_body(info.construct):
+                value = None
+                ann = None
+                if isinstance(node, ast.Assign) \
+                        and len(node.targets) == 1 \
+                        and is_s_attr(node.targets[0]):
+                    value = node.value
+                elif isinstance(node, ast.AnnAssign) \
+                        and is_s_attr(node.target):
+                    value = node.value
+                    ann = node.annotation
+                else:
+                    continue
+                form = None
+                if isinstance(value, ast.Dict):
+                    form = "dict literal bound to state"
+                elif isinstance(value, ast.Call) \
+                        and isinstance(value.func, ast.Name) \
+                        and value.func.id == "dict":
+                    form = "dict() bound to state"
+                elif ann is not None and "Dict" in \
+                        ast.unparse(ann):
+                    form = "Dict[...] state annotation"
+                if form is not None:
+                    sites.append((info.file, node.lineno,
+                                  form, info.cls_name))
+        for (mod_name, const_name), rec in \
+                self.module_consts.items():
+            if isinstance(rec.get("value"), dict):
+                sites.append((mod_name, 0,
+                              f"module-constant dict table "
+                              f"{const_name}",
+                              ""))
+        sites.sort()
+        self.dict_census_sites = sites
         return sites
 
     def dc_key(self, cls):
@@ -6957,22 +7007,6 @@ class Translator:
             plan.sub_plans[attr] = sub
         self._promote_class_methods(plan)
         self._find_promoted(plan)
-        # Back-references (pattern A): the subtree exists now, so
-        # resolve each declared setattr to the child's plan and the
-        # target's plan. Plans are shared by class key, so a field
-        # declared under one parent is carried by every plan of that
-        # class (it simply stays None where no parent injects it -
-        # the same value the Python getattr default yields there).
-        for chain, name, vchain in info.backrefs:
-            child = plan
-            for a in chain:
-                child = child.sub_plans.get(a) if child else None
-            val = plan
-            for a in vchain:
-                val = val.sub_plans.get(a) if val else None
-            if child is not None and val is not None:
-                child.backref_fields[name] = val
-                plan.backref_wiring.append((chain, name, vchain))
         self._register_attach_wiring(plan)
         self._register_callbacks(plan)
         # SM: component lists resolve before port aliases -
@@ -15774,6 +15808,8 @@ class Scanner:
         for dcname, dc in self.tr.dataclasses.items():
             for mname, node in dc.methods.items():
                 self.scan_dc_body(dc, node, f"method {dcname}.{mname}")
+        self._check_dc_dict_fields()
+        self._check_backref_forms()
         for key, rec in self.tr.module_helpers.items():
             if "extern" in rec or "python_only" in rec:
                 continue  # S-C: a declared form's body is not
@@ -16352,8 +16388,155 @@ class Scanner:
                 | set(plan.aliases)
                 | {"reset"})
 
+    def _check_dict_forms(self, info, plan, root, ctx):
+        """Dict elimination (Route E) in-body arm, mirroring
+        the SM dynattr refusal: in a translated body, the
+        dict forms over state/carrier/local values are
+        OUT_OF_DIALECT - a dict literal, a dict() call, a
+        Dict[...] annotation, and a dict-method call
+        (.get/.items/.keys/.values/.setdefault/.update) on a
+        dict-typed state value. The refusal keys on
+        dict-TYPED values, not method names (lists share
+        .pop/.clear); module-constant tables (the F10 census)
+        are NOT refused here - their reads ride the
+        Translator.collect_dict_census WARNING channel until
+        the F10 items convert them. The section 5 diagnostic
+        bodies (get_perf / get_train_census) are exempt by
+        name, as in dict_guard.py. Dataclass carriers are
+        covered by _check_dc_dict_fields: a Dict-typed
+        dataclass field cannot exist in translated code, so
+        no dict-typed carrier value can reach a body."""
+        if getattr(root, "name", None) in DICT_ARM_EXEMPT_BODIES:
+            return
+        if _dict_arm_exempt_file(info.file):
+            return
+        for n in ast.walk(root):
+            if isinstance(n, ast.Dict):
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    "dict literal in a translated body - the "
+                    "dict kind is retired for state/carrier/"
+                    "local forms (dict elimination Route E); "
+                    "use a fixed-shape record or an indexed "
+                    "list")
+            elif isinstance(n, ast.Subscript) \
+                    and isinstance(n.value, ast.Name) \
+                    and n.value.id == "Dict":
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    "Dict[...] annotation in a translated "
+                    "body - the dict kind is retired for "
+                    "state/carrier/local forms (dict "
+                    "elimination Route E)")
+            elif isinstance(n, ast.Call) \
+                    and isinstance(n.func, ast.Name) \
+                    and n.func.id == "dict":
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    "dict() call in a translated body - the "
+                    "dict kind is retired for state/carrier/"
+                    "local forms (dict elimination Route E)")
+            elif isinstance(n, ast.Call) \
+                    and isinstance(n.func, ast.Attribute) \
+                    and n.func.attr in DICT_METHODS \
+                    and plan is not None \
+                    and self._receiver_is_dict_state(
+                        plan, n.func.value):
+                self.diags.add(
+                    OUT_OF_DIALECT, info, n, ctx,
+                    f"dict-method call .{n.func.attr}() on a "
+                    f"dict-typed state value in a translated "
+                    f"body - the dict kind is retired for "
+                    f"state forms (dict elimination Route E)")
+
+    @staticmethod
+    def _receiver_is_dict_state(plan, expr):
+        """True when expr denotes a dict-typed component
+        state value: s.<field> (or a subscript of it) whose
+        declared field type contains the dict kind."""
+        e = expr
+        while isinstance(e, ast.Subscript):
+            e = e.value
+        if isinstance(e, ast.Attribute) and is_s_attr(e):
+            t = plan.field_types.get(e.attr)
+            return t is not None and _type_has_dict(t)
+        return False
+
+    def _check_dc_dict_fields(self):
+        """Dict elimination (Route E): a Dict-typed field on
+        a translated dataclass (a carrier) is OUT_OF_DIALECT
+        - the fixed-shape record is the carrier form. The
+        serializer methods' Dict[str, Any] return annotations
+        are not fields and are not touched."""
+        for dcname, dc in self.tr.dataclasses.items():
+            if _dict_arm_exempt_file(dc.file):
+                continue
+            for fname, ftype, _ in dc.fields:
+                if _type_has_dict(ftype):
+                    self.diags.add(
+                        OUT_OF_DIALECT, dc, None,
+                        f"dataclass {dcname}",
+                        f"dataclass field {dcname}.{fname} is "
+                        f"dict-typed {ftype!r} - the dict kind "
+                        f"is retired for carriers (dict "
+                        f"elimination Route E); use a "
+                        f"fixed-shape record")
+
+    def _check_backref_forms(self):
+        """Pattern-A retirement (2026-12-14): an
+        object.__setattr__(target, "name", value) call in a
+        component's construct is a pattern-A back-reference
+        declaration, and the shape is OUT_OF_DIALECT. The
+        translator's pattern-A apparatus - the ModelInfo
+        census (_find_backrefs/_match_backref), the Plan
+        registration, and the _init_state wiring emission
+        (_emit_backref_stmt) - is retired: the model's two
+        injections (_sb_ref, _iq_parent_ref) were replaced
+        by method interfaces (backref Routes A+B), and a
+        future use is refused here, at generation, naming
+        the construct and its location - never silently
+        supported (the retired emission) and never silently
+        ignored (the retired census dropped non-s-chain
+        values without a word). The walk covers every
+        analyzed class's base-merged construct statements -
+        the population the retired census walked - pruning
+        nested callables: an object.__setattr__ inside a
+        translated body is the in-body dynattr refusal's
+        territory, not this check's. The replacement forms
+        are a method interface (CalleeIfcCL/CallerIfcCL) or
+        an attach method."""
+        seen = set()
+        stack = list(self.tr.infos.values())
+        while stack:
+            info = stack.pop()
+            if id(info) in seen:
+                continue
+            seen.add(id(info))
+            stack.extend(info.bases)
+            for stmt in info.construct_stmts:
+                for node in _walk_construct_body(stmt):
+                    if isinstance(node, ast.Call) \
+                            and len(node.args) == 3 \
+                            and isinstance(node.func, ast.Attribute) \
+                            and node.func.attr == "__setattr__" \
+                            and isinstance(node.func.value,
+                                           ast.Name) \
+                            and node.func.value.id == "object" \
+                            and isinstance(node.args[1],
+                                           ast.Constant) \
+                            and isinstance(node.args[1].value, str):
+                        self.diags.add(
+                            OUT_OF_DIALECT, info, node, "construct",
+                            "pattern-A back-reference declaration: "
+                            "object.__setattr__ with target member "
+                            f"{node.args[1].value!r} - the "
+                            "pattern-A apparatus is retired; carry "
+                            "the reference through a method "
+                            "interface or an attach method")
+
     def scan_body(self, plan, root, ctx):
         info = plan.info
+        self._check_dict_forms(info, plan, root, ctx)
         known = self._known_s_attrs(plan)
         body_locals = assigned_names(root) | \
             {a.arg for a in root.args.args} | \
@@ -16540,6 +16723,7 @@ class Scanner:
         (cluster 4): the Grill 8 purity rule is this scan - no s,
         no dynamic calls, and nested module calls must themselves
         resolve to extracted helpers."""
+        self._check_dict_forms(info, None, root, ctx)
         body_locals = assigned_names(root) | \
             {a.arg for a in root.args.args} | \
             {a.arg for a in root.args.kwonlyargs} | \
@@ -22588,36 +22772,6 @@ class Emitter:
             elif isinstance(body[0], str):
                 self.L.append(f"        return {zero_value(ret)}")
 
-    def _emit_backref_stmt(self, plan, stmt):
-        """Emit the wiring assignment(s) for a pattern-A
-        object.__setattr__ declaration statement (a direct call, or
-        a loop over s-chains whose body is such calls)."""
-        calls = []
-        if isinstance(stmt, ast.Expr):
-            calls.append((None, stmt.value))
-        elif isinstance(stmt, ast.For):
-            chains = [_s_chain(e) for e in stmt.iter.elts]
-            for s2 in stmt.body:
-                if isinstance(s2, ast.Expr):
-                    calls.append((chains, s2.value))
-        for chains, call in calls:
-            if not _is_backref_call(call):
-                continue
-            target, name_node, value = call.args
-            vchain = _s_chain(value)
-            if vchain is None:
-                continue
-            rhs = "self" + "".join(f".{a}" for a in vchain)
-            tchain = _s_chain(target)
-            targets = [tchain] if tchain is not None else chains
-            if not targets:
-                continue
-            for ch in targets:
-                if ch is None:
-                    continue
-                lhs = "self." + ".".join(ch + (name_node.value,))
-                self.L.append(f"        {lhs} = {rhs}")
-
     def emit_init_stmts(self, plan):
         info = plan.info
         classified_assigns = (
@@ -22904,22 +23058,6 @@ class Emitter:
                 self._emit_sub_construction(plan, decl_name)
                 emitted_any = True
                 return emitted_any
-            if _is_backref_call(stmt.value):
-                # A back-reference declaration (pattern A):
-                # emit the wiring here, in _init_state - the
-                # subcomponents are (re)created by the init
-                # statements above, so __init__-time wiring
-                # would be discarded.
-                self._emit_backref_stmt(plan, stmt)
-                emitted_any = True
-            return emitted_any
-        if isinstance(stmt, ast.For) and not stmt.orelse \
-                and stmt.body and all(
-                    isinstance(s2, ast.Expr)
-                    and _is_backref_call(s2.value)
-                    for s2 in stmt.body):
-            self._emit_backref_stmt(plan, stmt)
-            emitted_any = True
             return emitted_any
         if isinstance(stmt, ast.If):
             if _is_ifc_stmt(plan, stmt):
@@ -25465,31 +25603,44 @@ def main():
     with open(a.report, "w") as f:
         f.write(report + "\n")
     dyn_sites = tr.collect_construct_dynamic()
-    dyn_allow = [s for s in dyn_sites if s[5]]
     dyn_unallow = [s for s in dyn_sites if not s[5]]
     for dfile, dline, dform, dcls, dmember, _ in dyn_unallow:
+        tail = ("pattern-A back-reference declaration - the "
+                "Scanner refused this generation "
+                "(pattern-A retirement, 2026-12-14)"
+                if dform == "object.__setattr__" else
+                "construct-time dynamic attribute access, "
+                "flagged for future elimination (warning only, "
+                "not a generation refusal)")
         print(f"DYNAMIC-CONSTRUCT WARNING: {dfile}:{dline}: "
-              f"{dform}() in construct() of {dcls} - "
-              f"construct-time dynamic attribute access, "
-              f"flagged for future elimination (warning only, "
-              f"not a generation refusal)", file=sys.stderr)
-    for dfile, dline, dform, dcls, dmember, _ in dyn_allow:
-        print(f"DYNAMIC-CONSTRUCT ALLOWLISTED: {dfile}:{dline}: "
-              f"{dform}({dmember}) in construct() of {dcls} - "
-              f"back-reference injection, retained and "
-              f"allowlisted by target member name "
-              f"(static_members_pricing.md S4.3/S6); flagged "
-              f"for the record, not counted against the gate",
+              f"{dform}() in construct() of {dcls} - {tail}",
               file=sys.stderr)
     print(f"DYNAMIC-CONSTRUCT CENSUS for {cls.__name__}: "
           f"{len(dyn_sites)} flagged ({len(dyn_unallow)} "
-          f"unallowlisted, {len(dyn_allow)} allowlisted "
-          f"back-reference injection(s))", file=sys.stderr)
+          f"unallowlisted)", file=sys.stderr)
     for dfile, dline, dform, dcls, dmember, dallow in dyn_sites:
         print(f"  census: {dfile}:{dline}: {dform}() in "
-              f"construct() of {dcls}"
-              + (f" [allowlisted back-reference injection: "
-                 f"{dmember}]" if dallow else ""),
+              f"construct() of {dcls}",
+              file=sys.stderr)
+    if not len(tr.diags):
+        # The module-constant half of the dict census reads
+        # tr.module_consts, which emission populates; harvest
+        # it now (collect_module_consts is idempotent - the
+        # Emitter's own call below then finds nothing new).
+        # Refused generations skip the census: the report
+        # carries the refusal.
+        tr.collect_module_consts()
+    dict_sites = tr.collect_dict_census()
+    for kfile, kline, kform, kcls in dict_sites:
+        print(f"DICT-CONSTRUCT WARNING: {kfile}:{kline}: "
+              f"{kform} ({kcls}) - construct-time / module-level "
+              f"dict form, flagged for the F10 conversion queue "
+              f"(warning only, not a generation refusal)",
+              file=sys.stderr)
+    print(f"DICT-CONSTRUCT CENSUS for {cls.__name__}: "
+          f"{len(dict_sites)} flagged", file=sys.stderr)
+    for kfile, kline, kform, kcls in dict_sites:
+        print(f"  census: {kfile}:{kline}: {kform} ({kcls})",
               file=sys.stderr)
     if len(tr.diags):
         print(f"GENERATION REFUSED: {len(tr.diags)} problem(s) - "

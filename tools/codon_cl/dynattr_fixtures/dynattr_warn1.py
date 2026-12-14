@@ -52,7 +52,7 @@ def main():
           "dynattr_warn1_model.py" in err, True)
     check("census summary present",
           "DYNAMIC-CONSTRUCT CENSUS for DynWarnCL: 1 flagged "
-          "(1 unallowlisted, 0 allowlisted" in err, True)
+          "(1 unallowlisted)" in err, True)
     check("census lists the site", "census: " in err and
           "getattr() in construct() of DynWarnCL" in err, True)
     if FAILS:
