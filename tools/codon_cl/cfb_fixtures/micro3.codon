@@ -1,0 +1,12 @@
+@dataclass
+class C3:
+    a: int
+    b: int
+    def __init__(self, a: int = 8, b: int = 4):
+        self.a = a
+        self.b = b
+
+def g(cfg: C3 = C3(a=8, b=4)) -> int:
+    return cfg.a + cfg.b
+
+print(g())

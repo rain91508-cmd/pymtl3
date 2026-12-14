@@ -1,0 +1,13 @@
+@dataclass
+class C2:
+    a: int
+    t: Tuple[int, int]
+    def __init__(self, a: int = 8, t: Tuple[int, int] = (16, 32)):
+        self.a = a
+        self.t = t
+
+def f(cfg: C2 = C2(a=8, t=(16, 32))) -> int:
+    return cfg.a + cfg.t[0]
+
+print(f())
+print(f(C2(1, (2, 3))))

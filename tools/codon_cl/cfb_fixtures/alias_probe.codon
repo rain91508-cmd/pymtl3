@@ -1,0 +1,20 @@
+@dataclass
+class LCfg:
+    sizes: List[int]
+
+def fresh() -> LCfg:
+    return LCfg([16, 32])
+
+def get_len(cfg: LCfg = LCfg([16, 32])) -> int:
+    cfg.sizes.append(64)
+    return len(cfg.sizes)
+
+# If the default expression is evaluated once (Python def-time
+# semantics), the second call sees the first call's append:
+# lengths print 3 then 4. If evaluated per call: 3 then 3.
+print(get_len())
+print(get_len())
+a = fresh()
+b = fresh()
+a.sizes.append(99)
+print(len(b.sizes))
