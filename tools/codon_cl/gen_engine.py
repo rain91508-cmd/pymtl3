@@ -5366,6 +5366,35 @@ def _walk_construct_body(node):
         yield from _walk_construct_body(child)
 
 
+def _aux_call_tail(func):
+    """The terminal name of a call target expression: the
+    attribute name at the end of a (possibly subscripted)
+    chain (s.rf_write[cls][w] -> 'rf_write'), or the bare
+    name of a plain call."""
+    while isinstance(func, ast.Subscript):
+        func = func.value
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return None
+
+
+def _aux_find(stmts, pred, out):
+    """Collect (statement_list, index) for every statement in
+    the nested statement lists of stmts satisfying pred, in
+    document order (a statement precedes its own children)."""
+    for i, st in enumerate(stmts):
+        if pred(st):
+            out.append((stmts, i))
+        for attr in ("body", "orelse", "finalbody"):
+            sub = getattr(st, attr, None)
+            if isinstance(sub, list):
+                _aux_find(sub, pred, out)
+        for h in getattr(st, "handlers", []) or []:
+            _aux_find(h.body, pred, out)
+
+
 class Translator:
     def __init__(self, root_cls, root_params):
         self.diags = Diagnostics()
@@ -5400,6 +5429,12 @@ class Translator:
         self._caps_cache = {}         # dc name -> cap tree or None
         self._caps_type_cache = {}    # type tuple -> cap tree or None
         self.inf = None               # Inference, set by the driver
+        self.aux = None               # auxiliary-observer hook
+                                      # arm: the loaded aux
+                                      # manifest's record, or None
+                                      # (no manifest - the arm is
+                                      # inert and generation is
+                                      # exactly as before)
         self.root_cls = root_cls
         self.root_params = root_params
         self.root_plan = None         # set by build_root
@@ -5922,6 +5957,171 @@ class Translator:
             if isinstance(obj, type) and dc_mod.is_dataclass(obj):
                 self.register_dataclass(obj)
 
+    # -- auxiliary-observer hook arm ------------------------------
+    #
+    # A GENERIC capability, carrying no observer content of
+    # its own. An aux manifest (JSON, --aux-manifest) declares:
+    # an auxiliary Python module whose functions compile WITH
+    # the engine as ordinary module helpers; a state dataclass
+    # + factory the Emitter instantiates as a module global;
+    # a word-stream drain protocol (flatten + word) the host
+    # reads through two fixed exports; and hook sites -
+    # (component path, method, anchor) triples at which a call
+    # to a declared aux function is inserted into the plan's
+    # own AST before helper collection, so collection,
+    # Inference, the Scanner and the Rewriter treat the
+    # inserted calls as ordinary code. The one resolution
+    # privilege the arm grants is aux_key(): a bare name the
+    # manifest declares resolves to the aux module's helper
+    # from any body. What the hooks observe, what the state
+    # holds, and what the stream means are the aux module's
+    # business alone; the translator never learns them, and
+    # with no manifest the arm is inert.
+
+    def aux_key(self, fname):
+        """The module-helper key a manifest-declared aux
+        function name resolves to, or None."""
+        if self.aux is None:
+            return None
+        if fname in self.aux["funcs"]:
+            return (self.aux["module_name"], fname)
+        return None
+
+    def load_aux(self, manifest_path, root_plan):
+        import importlib.util
+        with open(manifest_path) as f:
+            spec = json.load(f)
+        aspec = spec["aux"]
+        base = os.path.dirname(os.path.abspath(manifest_path))
+        mod_path = aspec["module"]
+        if not os.path.isabs(mod_path):
+            mod_path = os.path.join(base, mod_path)
+        stem = re.sub(r"\W", "_", os.path.splitext(
+            os.path.basename(mod_path))[0])
+        mod_name = f"codon_cl_aux_{stem}"
+        ispec = importlib.util.spec_from_file_location(
+            mod_name, mod_path)
+        module = importlib.util.module_from_spec(ispec)
+        sys.modules[mod_name] = module
+        ispec.loader.exec_module(module)
+        dinfo = self.modfunc_info(module)
+        if dinfo is None:
+            raise AuxError(
+                aspec, "the aux module has no readable source")
+        funcs = {}
+        for fname in aspec["functions"]:
+            obj = module.__dict__.get(fname)
+            if not inspect.isfunction(obj) \
+                    or fname not in dinfo.funcs:
+                raise AuxError(
+                    aspec, f"aux function {fname!r} is not a "
+                    f"module-level def of {mod_path}")
+            funcs[fname] = obj
+        for role in ("state_factory", "flatten_fn", "word_fn"):
+            if aspec[role] not in funcs:
+                raise AuxError(
+                    aspec, f"{role} {aspec[role]!r} is not in "
+                    f"the manifest's functions list")
+        state_cls = module.__dict__.get(aspec["state_type"])
+        if not (isinstance(state_cls, type)
+                and dc_mod.is_dataclass(state_cls)):
+            raise AuxError(
+                aspec, f"state_type {aspec['state_type']!r} "
+                f"is not a dataclass the aux module defines")
+        sinfo = self.register_dataclass(state_cls)
+        self.aux = {
+            "module_name": mod_name, "module": module,
+            "funcs": funcs,
+            "state_global": aspec["state_global"],
+            "state_factory": aspec["state_factory"],
+            "flatten_fn": aspec["flatten_fn"],
+            "word_fn": aspec["word_fn"],
+            "state_emit": sinfo.name,
+            "hooks": [],
+        }
+        for hook in spec.get("hooks", []):
+            self._aux_insert_hook(hook, root_plan)
+        return self.aux
+
+    def _aux_insert_hook(self, hook, root_plan):
+        plan = root_plan
+        for seg in hook["component"].split("."):
+            nxt = plan.sub_plans.get(seg)
+            if nxt is None:
+                raise AuxError(
+                    hook, f"component path segment {seg!r} is "
+                    f"not a subcomponent of {plan.cls_name}")
+            plan = nxt
+        cands = {}
+        for _ctx, node in plan.all_bodies():
+            if isinstance(node, ast.FunctionDef):
+                cands.setdefault(node.name, {})[id(node)] = node
+        for bname, (_kind, node) in plan.info.blocks.items():
+            if isinstance(node, ast.FunctionDef):
+                cands.setdefault(bname, {})[id(node)] = node
+        named = cands.get(hook["method"], {})
+        if len(named) != 1:
+            raise AuxError(
+                hook, f"method {hook['method']!r} resolves to "
+                f"{len(named)} bodies in {plan.cls_name}, "
+                f"expected exactly 1")
+        node = next(iter(named.values()))
+        if hook["call"] not in self.aux["funcs"]:
+            raise AuxError(
+                hook, f"call {hook['call']!r} is not a declared "
+                f"aux function")
+        anchor = hook["anchor"]
+        kind = anchor["kind"]
+        match = anchor["match"]
+        if kind in ("after_stmt", "before_stmt"):
+            want = " ".join(match.split())
+
+            def pred(st):
+                return " ".join(ast.unparse(st).split()) == want
+        elif kind in ("after_call", "before_call"):
+
+            def pred(st):
+                # A call anchor names the statement that
+                # PERFORMS the call: an expression statement
+                # (or assignment/return) whose own value is
+                # the call. A compound statement that merely
+                # contains the call in a nested suite is not
+                # the call site - anchoring there would place
+                # the hook outside the scopes the call's own
+                # statement lives in.
+                if not isinstance(st, (ast.Expr, ast.Assign,
+                                       ast.AnnAssign,
+                                       ast.AugAssign, ast.Return)):
+                    return False
+                v = st.value
+                return isinstance(v, ast.Call) \
+                    and _aux_call_tail(v.func) == match
+        else:
+            raise AuxError(hook, f"unknown anchor kind {kind!r}")
+        found = []
+        _aux_find(node.body, pred, found)
+        occ = int(anchor.get("occurrence", 1))
+        if len(found) < occ:
+            raise AuxError(
+                hook, f"anchor {match!r} matched {len(found)} "
+                f"statement(s) in {plan.cls_name}."
+                f"{hook['method']}, fewer than the declared "
+                f"occurrence {occ}")
+        lst, idx = found[occ - 1]
+        call = ast.Expr(value=ast.Call(
+            func=ast.Name(id=hook["call"], ctx=ast.Load()),
+            args=[ast.parse(a, mode="eval").body
+                  for a in hook["args"]],
+            keywords=[]))
+        lst.insert(idx + 1 if kind.startswith("after") else idx,
+                   call)
+        ast.fix_missing_locations(node)
+        self.aux["hooks"].append({
+            "name": hook["name"], "component": hook["component"],
+            "method": hook["method"], "anchor": anchor,
+            "call": hook["call"],
+            "matches": len(found)})
+
     # -- module-level helpers (cluster 4) ------------------------------
 
     def modfunc_info(self, module):
@@ -6134,6 +6334,20 @@ class Translator:
         for dc in self.dataclasses.values():
             for node in dc.methods.values():
                 work.append((node, dc))
+        if self.aux is not None:
+            # The hook arm's own entry points (the state
+            # factory, the flatten and word functions) are
+            # called by the emitted scaffolding, not by any
+            # model body, so body reachability never sees
+            # them: seed each as a call written in the aux
+            # module itself, so it registers through the same
+            # path as a hook-referenced function.
+            ainfo = self.modfunc_info(self.aux["module"])
+            for role in ("state_factory", "flatten_fn",
+                         "word_fn"):
+                seed = ast.parse(f"{self.aux[role]}()",
+                                 mode="eval")
+                work.append((seed, ainfo))
         seen = set()
         while work:
             node, home = work.pop()
@@ -6174,6 +6388,11 @@ class Translator:
                 for fname in cand:
                     obj = home.module_lookup(fname)
                     key = self.module_func_key(obj, home.module)
+                    if key is None:
+                        # Auxiliary-observer hook arm: a bare
+                        # name the loaded aux manifest declares
+                        # resolves to the aux module's helper.
+                        key = self.aux_key(fname)
                     if key is None or key in self.module_helpers:
                         continue
                     dinfo = self.modfunc_info(sys.modules[key[0]])
@@ -11971,7 +12190,16 @@ class Inference:
             return self.tr.cmh_bases[fn]
         obj = home.module_lookup(fn)
         key = self.tr.module_func_key(obj, home.module)
-        return key if key in self.tr.module_helpers else None
+        if key in self.tr.module_helpers:
+            return key
+        # Auxiliary-observer hook arm: a bare name the loaded
+        # aux manifest declares resolves to the aux module's
+        # helper (the inserted hook calls live in model bodies,
+        # whose home modules do not bind the aux names).
+        akey = self.tr.aux_key(fn)
+        if akey is not None and akey in self.tr.module_helpers:
+            return akey
+        return None
 
     # -- literal-name introspection resolution -------------------------
     #
@@ -16576,6 +16804,10 @@ class Scanner:
                         or fn in plan.gentime or fn in plan.promoted \
                         or fn in EXCEPTION_NAMES:
                     pass
+                elif self.tr.aux_key(fn) is not None:
+                    # Auxiliary-observer hook arm: a hook call
+                    # the loaded aux manifest declared.
+                    pass
                 elif fn in module_names:
                     obj = info.module_lookup(fn)
                     if not isinstance(obj, type):
@@ -16614,6 +16846,7 @@ class Scanner:
                         or nm in self.tr.dataclasses \
                         or nm in plan.gentime \
                         or nm in EXCEPTION_NAMES \
+                        or self.tr.aux_key(nm) is not None \
                         or id(n) in self._resolved_names:
                     pass
                 else:
@@ -16750,6 +16983,10 @@ class Scanner:
                 elif fn in BUILTINS_OK or fn in EXCEPTION_NAMES \
                         or fn in self.tr.dataclasses:
                     pass
+                elif self.tr.aux_key(fn) is not None:
+                    # Auxiliary-observer hook arm: a hook call
+                    # the loaded aux manifest declared.
+                    pass
                 elif fn in module_names:
                     obj = info.module_lookup(fn)
                     if not isinstance(obj, type):
@@ -16775,6 +17012,7 @@ class Scanner:
                         or nm in module_names \
                         or nm in self.tr.dataclasses \
                         or nm in EXCEPTION_NAMES \
+                        or self.tr.aux_key(nm) is not None \
                         or id(n) in self._resolved_names:
                     pass
                 else:
@@ -18849,25 +19087,37 @@ class Rewriter(ast.NodeTransformer):
                 u >>= 64
             if not limbs:
                 limbs = [0]
-            out = None
-            for i, limb in enumerate(limbs):
-                piece = ast.Call(
+
+            def _iw(c):
+                return ast.Call(
                     func=ast.Subscript(
                         value=ast.Name(id="Int", ctx=ast.Load()),
                         slice=ast.Constant(value=width),
                         ctx=ast.Load()),
-                    args=[ast.Constant(value=limb)], keywords=[])
+                    args=[ast.Constant(value=c)], keywords=[])
+
+            def _limb(limb):
+                # Each limb is built from two 32-bit halves:
+                # a bare decimal >= 2**63 is not a
+                # representable Codon literal - it is typed
+                # int64 first and wraps, so Int[128](
+                # 18446744073709551615) evaluates to -1 and
+                # the limb itself would be wrong.  Halves
+                # keep every emitted literal <= 2**32 - 1.
+                lo = _iw(limb & 0xFFFFFFFF)
+                hi = ast.BinOp(
+                    left=_iw((limb >> 32) & 0xFFFFFFFF),
+                    op=ast.LShift(), right=_iw(32))
+                return ast.BinOp(left=lo, op=ast.BitOr(),
+                                 right=hi)
+
+            out = None
+            for i, limb in enumerate(limbs):
+                piece = _limb(limb)
                 if i:
                     piece = ast.BinOp(
                         left=piece, op=ast.LShift(),
-                        right=ast.Call(
-                            func=ast.Subscript(
-                                value=ast.Name(id="Int",
-                                               ctx=ast.Load()),
-                                slice=ast.Constant(value=width),
-                                ctx=ast.Load()),
-                            args=[ast.Constant(value=64 * i)],
-                            keywords=[]))
+                        right=_iw(64 * i))
                 out = piece if out is None else ast.BinOp(
                     left=out, op=ast.BitOr(), right=piece)
             return ast.copy_location(out, expr)
@@ -19429,6 +19679,18 @@ class Rewriter(ast.NodeTransformer):
             # compiled form of the widening conversion (the
             # annotation fold's call-form sibling, priced in
             # the V-2.5 program's R1).
+            # A constant argument outside the int64 range
+            # cannot ride the bare swap: its decimal is
+            # typed int64 first and wraps (and past 2**64
+            # does not fit at all, a build error).  Delegate
+            # it to _int_wrap, whose limb path builds the
+            # value exactly; non-constant arguments and
+            # in-range constants keep the verbatim swap.
+            _cv = self._const_int_value(node.args[0])
+            if _cv is not None and not (-(1 << 63) <= _cv
+                                        < (1 << 63)):
+                return self._int_wrap(node.args[0],
+                                      _vec_width())
             node.func = ast.Subscript(
                 value=ast.Name(id="Int", ctx=ast.Load()),
                 slice=ast.Constant(value=_vec_width()),
@@ -19692,6 +19954,14 @@ class Rewriter(ast.NodeTransformer):
                 # typing; emission now agrees with it.
                 obj = self.info.module_lookup(node.func.id)
             key = self.inf.tr.module_func_key(obj, self.home)
+            if key is None:
+                # Auxiliary-observer hook arm: an inserted
+                # hook call names a function of the aux
+                # module, which no model module binds; the
+                # loaded manifest is its resolution home
+                # (Inference._module_helper_key resolves the
+                # same names for typing).
+                key = self.inf.tr.aux_key(node.func.id)
             if key is not None \
                     and key in self.inf.tr.module_helpers:
                 node.func = ast.Name(
@@ -20255,17 +20525,24 @@ class Rewriter(ast.NodeTransformer):
                             # the bases (see visit_Call).
                             obj = self.info.module_lookup(
                                 node.id)
+                        key = None
                         if obj is not None:
                             key = self.inf.tr.module_func_key(
                                 obj, self.home)
-                            if key is not None and key in \
-                                    self.inf.tr.module_helpers:
-                                return ast.copy_location(
-                                    ast.Name(
-                                        id=self.inf.tr
-                                        .module_helpers[key]
-                                        ["emit"],
-                                        ctx=ast.Load()), node)
+                        if key is None:
+                            # Auxiliary-observer hook arm:
+                            # the value-position arm of the
+                            # manifest resolution (see
+                            # visit_Call).
+                            key = self.inf.tr.aux_key(node.id)
+                        if key is not None and key in \
+                                self.inf.tr.module_helpers:
+                            return ast.copy_location(
+                                ast.Name(
+                                    id=self.inf.tr
+                                    .module_helpers[key]
+                                    ["emit"],
+                                    ctx=ast.Load()), node)
         if self.plan is None:
             return node
         if isinstance(node.ctx, ast.Load) \
@@ -20663,6 +20940,21 @@ class BackdoorError(Exception):
         self.entry = entry
 
 
+class AuxError(Exception):
+    """Auxiliary-observer hook arm: an aux manifest entry
+    does not resolve against the elaborated tree (unknown
+    component path, unknown or ambiguous method, an anchor
+    that does not resolve to its declared occurrence, or an
+    aux function the aux module does not define). Like the
+    backdoor's rule, an unresolvable manifest entry is a
+    generation ERROR, never a silent skip."""
+    context = "aux manifest"
+
+    def __init__(self, entry, why):
+        super().__init__(f"aux manifest entry {entry!r}: {why}")
+        self.entry = entry
+
+
 class PostInitUnlowerable(Exception):
     """PI (post-init wiring): a dataclass __post_init__
     shape outside the wired arm - arguments beyond self
@@ -20959,6 +21251,10 @@ class Emitter:
         self.host_callbacks = []
         self.host_callbacks_skipped = []
         self._hc_ctr = 0
+        # Auxiliary-observer hook arm: the fields.json record
+        # of the loaded aux manifest, filled by emit_aux (None
+        # when no manifest was loaded - the arm is inert).
+        self.aux_map = None
 
     # -- helpers ---------------------------------------------------------
 
@@ -23808,6 +24104,7 @@ class Emitter:
         # them.
         self.emit_backdoor()
         self.emit_host_callbacks()
+        self.emit_aux()
 
         line_map = {}
         gen_line = 1
@@ -24709,6 +25006,41 @@ class Emitter:
             "element_type": self._bd_type_name(elem_t),
             "rw": entry.get("rw"), "symbols": symbols})
 
+    def emit_aux(self):
+        """Auxiliary-observer hook arm: instantiate the aux
+        state global from the manifest's factory and emit the
+        two fixed drain-protocol exports. The aux functions
+        themselves are ordinary module helpers, emitted by the
+        standard helper loop; the hook calls are ordinary
+        calls in the plan bodies. Nothing here knows what the
+        aux module observes."""
+        aux = self.tr.aux
+        if aux is None:
+            return
+        helpers = self.tr.module_helpers
+        mod = aux["module_name"]
+        factory = helpers[(mod, aux["state_factory"])]["emit"]
+        flatten_fn = helpers[(mod, aux["flatten_fn"])]["emit"]
+        word_fn = helpers[(mod, aux["word_fn"])]["emit"]
+        L = self.L
+        L.append(f"{aux['state_global']}: {aux['state_emit']} "
+                 f"= {factory}()")
+        L.append("")
+        L.append("@export")
+        L.append("def eng_aux_drain(h: int) -> int:")
+        L.append(f"    return {flatten_fn}()")
+        L.append("")
+        L.append("@export")
+        L.append("def eng_aux_word(h: int, i: int) -> int:")
+        L.append(f"    return {word_fn}(i)")
+        L.append("")
+        self.aux_map = {
+            "state_global": aux["state_global"],
+            "drain_export": "eng_aux_drain",
+            "word_export": "eng_aux_word",
+            "hooks": aux["hooks"],
+        }
+
     # -- R-8a (4a): host callbacks for unwired caller ports --
 
     def _hc_word_count(self, t, leaf=None):
@@ -25544,6 +25876,12 @@ def main():
                     "backdoor accessors are emitted for the "
                     "entries naming this root class, and only "
                     "those entries")
+    ap.add_argument("--aux-manifest", default=None,
+                    help="auxiliary-observer manifest (JSON): "
+                    "an auxiliary module compiled with the "
+                    "engine, its state global + drain exports, "
+                    "and manifest-declared hook sites inserted "
+                    "into plan bodies before helper collection")
     a = ap.parse_args()
 
     params = {}
@@ -25579,6 +25917,13 @@ def main():
     if dut is not None:
         try:
             root_plan = tr.build_root(dut)
+            if a.aux_manifest:
+                # Auxiliary-observer hook arm: load the aux
+                # module and insert the manifest's hook calls
+                # into the plan ASTs BEFORE helper collection,
+                # so collection closes over the aux functions
+                # from the inserted calls.
+                tr.load_aux(a.aux_manifest, root_plan)
             tr.collect_module_helpers()
             tr.resolve_bindings()
             tr.resolve_array_parent_wirings()
@@ -25672,7 +26017,7 @@ def main():
               f"see {a.report}")
         return 2
     except (UnresolvableDefault, PromotedFieldMismatch,
-            BackdoorError, C10Unlowerable,
+            BackdoorError, AuxError, C10Unlowerable,
             PostInitUnlowerable, ArrayWiringUnlanded,
             SplitTickShape) as e:
         # BL-2: an unfoldable signature default (M6) or a
@@ -25752,6 +26097,11 @@ def main():
         "host_callbacks": em.host_callbacks,
         "host_callbacks_skipped": em.host_callbacks_skipped,
     }
+    if em.aux_map is not None:
+        # Auxiliary-observer hook arm: present only when an
+        # aux manifest was loaded, so a manifest-free
+        # generation's fields.json is exactly as before.
+        meta["aux"] = em.aux_map
     with open(a.fields, "w") as f:
         json.dump(meta, f, indent=2)
 
